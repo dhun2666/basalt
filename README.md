@@ -15,6 +15,39 @@ with `HOST_MARCH=znver5`, with 4 slots, a 1M context, FP8 K/V and `spec` 4. Othe
 Windows and the other models are untested in this fork. The default portable build compiles and passes the CPU tests
 but has not run on a GPU.
 
+### Benchmarks
+
+Measured on 2026-12-29 on the hardware above (both GPUs at a 500 W power limit, PCIe x8 per card, driver 620.73.04),
+with the Flash MXFP4 pack (227.6 GiB), 4 slots, FP8 K/V and `spec` 4, compiled for Zen 5 (what `HOST_MARCH=znver5`
+does). The portable default build has not been benchmarked. Speeds are the engine log's own timings, one run each
+unless noted.
+
+**Reading a prompt with nothing cached**
+
+| Prompt | Tokens/s | Time |
+|---|---:|---:|
+| 6K tokens | 3,226 | 1.9 s |
+| 23K tokens | 6,905 | 3.4 s |
+| 114K tokens | 5,270 | 21.6 s |
+| 318K tokens | 5,564 | 57 s |
+| 212K tokens while another chat is replying | 4,213 | 50 s |
+
+The next turn of the 318K chat (6K new tokens) was read in 1.9 s.
+
+**Writing replies** (story prompts, speculative decoding on)
+
+| Replies at once | Tokens/s |
+|---|---:|
+| 1 | 120–144 |
+| 4 | 272 in total, about 68 each (two runs, same result) |
+
+The engine was ready 44 s after starting, with 93.5 GiB and 84.6 GiB in use on the two cards.
+
+**Tool calling:** 96/100 on [tool-eval-bench](https://github.com/SeraphimSerapis/tool-eval-bench) 3.0.0, 97 hard-mode
+scenarios, `reasoning_effort` max, temperature 0 (186 of 194 points: 91 passed, 4 partial, 2 failed, no safety
+warnings). This run used the build before the last upstream merge; the read, tool-call, JSON and image checks gave
+identical replies before and after that merge. Earlier builds of this work scored 94 and 97.
+
 ### Build
 
 ```sh
