@@ -1,5 +1,6 @@
 // src/models/mistral5/pack.cpp - reads the Mistral 5 pack's meta section.
 #include "models/mistral5/pack.hpp"
+#include "models/mistral5/flash_policy.hpp"
 
 #include "basalt/model/pack_json.hpp"
 
@@ -13,33 +14,6 @@ using core::Json;
 using namespace basalt::model::pack_json;
 
 }  // namespace
-
-bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
-    blocks.clear();
-    n_moe = 0;
-    int mixers = 0;
-    for (size_t i = 0; i < pattern.size(); ++i) {
-        const char c = pattern[i];
-        Block b;
-        b.layer = (int) i;
-        if (c == 'M' || c == '*') {
-            b.kind = c == 'M' ? Kind::Gdp : Kind::Sdsa;
-            b.mixer = mixers++;
-            if (i + 1 < pattern.size() && pattern[i + 1] == 'E') {
-                b.moe = n_moe++;
-                ++i;
-            }
-        } else if (c == '-') {
-            b.kind = Kind::Mlp;
-            b.mixer = std::max(mixers - 1, 0);
-        } else {
-            err = std::string("layer pattern: sublayer ") + std::to_string(i) + " is '" + c + "' (M, *, - or E after a mixer)";
-            return false;
-        }
-        blocks.push_back(b);
-    }
-    return true;
-}
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
@@ -82,6 +56,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.gdp.heads = (int) num("gdp.head_count");
     g.gdp.n = (int) num("gdp.householder_count");
     g.gdp.conv = (int) num("gdp.conv_kernel");
+    g.gdp.decay_lower_bound = (float) opt("gdp.decay_lower_bound", -1e30);
     const int gk = (int) num("gdp.key_length"), gv = (int) num("gdp.value_length");
     const int streams = (int) num("residual.stream_count");
     g.max_forget = (float) num("residual.max_forget");
@@ -91,6 +66,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.n_latent = (int) num("expert_latent_length");
     g.routed_scale = (float) num("expert_weights_scale");
     g.clamp = (float) num("activation_clamp");
+    if (const Json* rbs = kv->get("mistral5.router_bias_space"); rbs && rbs->is_string())
+        g.router_bias_logit = (rbs->s == "logit");
     g.mtp_layers = (int) opt("nextn_predict_layers", 0);
     g.mtp_depth = (int) opt("nextn_depth", 0);
     if (kv->get("mistral5.vision.block_count")) {
@@ -114,11 +91,25 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     int n_moe = 0;
     if (!parse_pattern(g.pattern, g.blocks, n_moe, err)) return false;
     g.n_moe = n_moe;
+    if (!flash_pack(g, g.pattern.size())) {
+        err = path + ": this build requires Mistral 5 Flash 422B geometry";
+        return false;
+    }
     if (g.n_embd % 256 || g.n_vocab <= 0 || g.n_ff % 256 || streams != kStreams || gk != kGdpK || gv != kGdpV ||
         g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.head_dim != kSdsaHeadDim || g.n_head > kSdsaMaxHeads ||
         g.idx_dim != kIdxDim || g.idx_heads > kIdxMaxHeads || g.n_expert > 512 || g.n_used > 16 || g.n_latent % 256 ||
         g.n_ff_exp % 256 || g.top_k <= 0 || g.top_k % 128) {
         err = path + ": a Mistral 5 geometry this engine does not run";
+        return false;
+    }
+    if ((g.idx_heads != 4 && g.idx_heads != 8) || g.n_embd < 1 || g.n_embd > 6144 || g.n_latent < 1 ||
+        g.n_ff_exp < 1 || g.n_used < 1 || g.n_used > g.n_expert) {
+        err = path + ": unsupported indexer, stream width or expert geometry";
+        return false;
+    }
+    if (g.vision && (g.img_token < 0 || g.img_token >= g.n_vocab || g.img_break < 0 || g.img_break >= g.n_vocab ||
+                     g.img_end < 0 || g.img_end >= g.n_vocab)) {
+        err = path + ": image token id outside the vocabulary";
         return false;
     }
     if (g.vision && (g.v_width % 256 || g.v_heads <= 0 || g.v_width / g.v_heads != 128 || g.v_merge != 2)) {
@@ -160,6 +151,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         p.experts[(size_t) l] = {(int) gu, (int) dt, off, by};
+        if (!p.experts[(size_t) l].fits(p.experts_range.bytes, g.n_expert)) {
+            err = "experts.layout: layer " + std::to_string(l) + " exceeds the experts section or has an empty span";
+            return false;
+        }
         seen[(size_t) l] = true;
     }
     for (int l = 0; l < n_layers; ++l)

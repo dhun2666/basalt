@@ -577,7 +577,7 @@ void test_gdp_gate_norm_mxfp8() {
 
 #include "prefill_tp2_scan_cases.inc"
 // ---- Test 6: fused out_mxfp8, BF16 streams (1-step + 40-step), & moe_sort parity/microbench -------------------------
-void test_pf_turbo_and_moe_sort() {
+void test_pf_turbo_and_moe_sort(m5::KvFmt fmt) {
     CK(cudaSetDevice(0));
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
@@ -731,11 +731,11 @@ void test_pf_turbo_and_moe_sort() {
         DBuf<float> dkv_in(0, hkv.size()); dkv_in.up(hkv);
         DBuf<int32_t> dpos_all(0, kKeys), dpos_q(0, kR), dsel(0, hsel.size());
         dpos_all.up(hpos_all); dpos_q.up(hpos_q); dsel.up(hsel);
-        DBuf<uint8_t> dcache(0, (size_t) kKeys * m5::kv_row_bytes(m5::KvFmt::Int8));
-        m5::SdsaCache sc{dcache.p, nullptr, m5::KvFmt::Int8, 0};
+        DBuf<uint8_t> dcache(0, (size_t) kKeys * m5::kv_row_bytes(fmt));
+        m5::SdsaCache sc{dcache.p, nullptr, fmt, 0};
         m5::kv_store(dkv_in.p, dkv_in.p, m5::kSdsaHeadDim, dpos_all.p, kKeys, sc, st);
         for (int H : {8, 16}) {
-            const int pass = m5::sdsa_pass_rows(kLimit, st, H, m5::KvFmt::Int8, H == 8);
+            const int pass = m5::sdsa_pass_rows(kLimit, st, H, fmt, H == 8);
             expect(pass > 0 && pass <= kLimit, "sdsa_pass_rows(H=%d) in (0, %d] (got %d)", H, kLimit, pass);
             const int64_t width = (int64_t) H * m5::kSdsaHeadDim, ld_q = width + 2 * m5::kSdsaHeadDim;
             std::vector<float> hq((size_t) kR * ld_q);
@@ -758,12 +758,16 @@ void test_pf_turbo_and_moe_sort() {
 
 #include "prefill_tp2_ops_test_sp.inc"
 
-int main() {
+int main(int argc, char** argv) {
+    const bool flash_fp8 = argc == 2 && std::strcmp(argv[1], "--flash-fp8") == 0;
+    if (argc != 1 && !flash_fp8) return 2;
+    const auto fmt = flash_fp8 ? m5::KvFmt::Fp8 : m5::KvFmt::Int8;
+    if (flash_fp8) std::puts("Flash TP2 prefill: FP8 KV split-pass and index packing");
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) { std::printf("SKIP mistral5_prefill_tp2_ops_test: no CUDA device\n"); return 77; }
     test_gdp_scan_prompt_tp2(); test_tp_sliced_fp8_halves(); test_gdp_conv_prep_gram_prompt();
-    test_gdp_gate_norm_mxfp8(); test_gdp_scan_tc_tp2(); test_pf_turbo_and_moe_sort(); test_stream_step_sp_pf(); test_sp_exchange();
-    test_sp_multipass(); test_idx_prepare_pack_unpack(); test_sp_deferred();
+    test_gdp_gate_norm_mxfp8(); test_gdp_scan_tc_tp2(); test_pf_turbo_and_moe_sort(fmt); test_stream_step_sp_pf(); test_sp_exchange();
+    test_sp_multipass(); test_idx_prepare_pack_unpack(fmt); test_sp_deferred();
     std::printf("mistral5_prefill_tp2_ops_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : (ndev < 2 ? 77 : 0);
 }

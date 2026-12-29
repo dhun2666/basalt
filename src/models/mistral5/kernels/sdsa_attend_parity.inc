@@ -1,5 +1,5 @@
-void test_attend_and_q8_parity(cudaStream_t st) {
-    constexpr int kHeads = 16, kTop = 2048;
+void test_attend_and_q8_parity(cudaStream_t st, int kHeads, bool flash_fp8) {
+    constexpr int kTop = 2048;
     const int64_t n_keys = 4096;
     const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
     const int64_t ld_q = (int64_t) kHeads * kSdsaHeadDim + 2 * kSdsaHeadDim;
@@ -19,6 +19,7 @@ void test_attend_and_q8_parity(cudaStream_t st) {
     void *d_q8_fused = zeros<uint8_t>(q8_bytes), *d_q8_ref = zeros<uint8_t>(q8_bytes);
 
     for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16}) {
+        if (flash_fp8 && fmt == KvFmt::Int8) continue;
         SdsaCache cache{};
         cache.fmt = fmt;
         cache.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
@@ -51,9 +52,10 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             if (h1[i] != h16[(size_t) 3 * kHeads * kSdsaHeadDim + i]) row_indep = false;
         expect(row_indep, "sdsa_attend row-independent (rows=1 bit-exact vs rows=16)");
 
-        if (fmt == KvFmt::Int8) {
+        if (fmt == KvFmt::Int8 || (flash_fp8 && fmt == KvFmt::Fp8)) {
             // Cross the score buffer boundary with a short tail. Each block must read its own query and choices.
-            constexpr int limit = 1024, rows = limit + 1, width = kHeads * kSdsaHeadDim;
+            constexpr int limit = 1024, rows = limit + 1;
+            const int width = kHeads * kSdsaHeadDim;
             const int pass = sdsa_pass_rows(limit, st);
             expect(pass > 0 && pass <= limit, "sdsa_pass_rows: within the score buffer");
             std::vector<int32_t> sel((size_t) rows * kTop);
@@ -214,7 +216,7 @@ void test_attend_and_q8_parity(cudaStream_t st) {
 
 // TP=2 8-head specialization parity: sdsa_attend and sdsa_attend_rows at heads=8 vs FP64 CPU ref
 // and bit-exact vs heads=16 padded with 8 zero heads (across Fp8, Int8, Bf16).
-void test_attend_h8_parity(cudaStream_t st) {
+void test_attend_h8_parity(cudaStream_t st, bool flash_fp8) {
     constexpr int kH8 = 8, kH16 = 16, kTop = 2048, kRows = 4;
     const int64_t n_keys = 3072;
     const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
@@ -236,6 +238,7 @@ void test_attend_h8_parity(cudaStream_t st) {
     float *or8 = zeros<float>((size_t) kRows * kH8 * kSdsaHeadDim), *or16 = zeros<float>((size_t) kRows * kH16 * kSdsaHeadDim);
     void* scr = zeros<uint8_t>(std::max(attn_scratch_bytes(kRows, kH8, kTop, n_keys), attn_scratch_bytes(kRows, kH16, kTop, n_keys)));
     for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16}) {
+        if (flash_fp8 && fmt == KvFmt::Int8) continue;
         SdsaCache c{}; c.fmt = fmt; c.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
         kv_store(dk, dv, kSdsaHeadDim, d_all, (int) n_keys, c, st);
         sdsa_attend(dq8, kH8 * kSdsaHeadDim, d_qpos, d_sel, kRows, kH8, kTop, scale, c, n_keys, scr, o8, st);

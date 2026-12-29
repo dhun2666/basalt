@@ -1,3 +1,7 @@
+#ifdef __linux__
+#include <sched.h>
+#include <unistd.h>
+#endif
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
 #include "state.hpp"
 #include "prompt_parts.hpp"
@@ -39,6 +43,7 @@ void Runtime::wake_park_prefault() {
 }
 
 void Runtime::run_park_prefault() {
+    (void) basalt::platform::pin_current_thread_to_helper_cpus();
     if (!basalt::platform::lower_thread_priority()) {
         park_prefault_disabled_.store(true);
         return;

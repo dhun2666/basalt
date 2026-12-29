@@ -1,8 +1,13 @@
+#ifdef __linux__
+#include <sched.h>
+#include <unistd.h>
+#endif
 // src/program/serve/session_request_read.cpp - a session server request's prompt: its room at admission, its images, and
 // the read of its windows.
 #include "err_line.hpp"
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
+#include "basalt/platform/cpu.hpp"
 
 #include <array>
 #include <exception>

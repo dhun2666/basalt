@@ -90,6 +90,7 @@ public:
         std::string name;
         uint64_t offset = 0;
         uint64_t bytes = 0;
+        uint8_t sha256[32] = {};   ///< the digest of the section's bytes from the pack's header table
         std::string path;   ///< the part file that holds it; `offset` is inside that file
     };
 

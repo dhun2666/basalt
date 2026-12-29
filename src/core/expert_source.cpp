@@ -8,6 +8,7 @@
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -655,6 +656,7 @@ struct FileExpertSource::AdviseWorker {
         th.join();
     }
     void run() {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
         std::vector<std::pair<int32_t, int32_t>> batch;
         for (;;) {
             {

@@ -26,6 +26,8 @@ struct TensorInfo {
     std::vector<uint64_t> shape; // GGUF order: dim 0 varies fastest
     uint32_t type = 0;
     uint64_t offset = 0;
+    std::string file_path;
+    uint64_t alt_file_size = 0;
     uint64_t elements() const {
         uint64_t n = 1;
         for (auto d : shape) n *= d;
@@ -121,7 +123,7 @@ public:
     const TensorInfo* find(const std::string& name) const;
     uint64_t count_type(const char* tn) const;
     const MetaValue* get(const std::string& key) const;
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    const uint8_t* tensor_data(const TensorInfo& t) const;
 
 private:
     void open();
@@ -129,7 +131,9 @@ private:
     void parse();
 
     std::string path_;
+    std::string data_path_;
     const uint8_t* base_ = nullptr;
+    mutable std::map<std::string, platform::MappedFile> extra_maps_;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
     uint64_t range_off_ = 0, range_bytes_ = 0;
     uint32_t version_ = 0;

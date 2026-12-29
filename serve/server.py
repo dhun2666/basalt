@@ -28,6 +28,8 @@ if sys.version_info < (3, 12):
     raise SystemExit(2)
 
 faulthandler.enable()   # a segfault leaves a Python traceback on stderr, before the serve imports can crash too
+import gc as _gc
+_gc.set_threshold(50_000, 50, 50)   # avoid mid-stream Gen-2 cyclic GC stop-the-world sweeps during SSE streaming
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script

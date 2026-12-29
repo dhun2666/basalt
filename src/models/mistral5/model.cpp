@@ -2,8 +2,10 @@
 // memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
 // many as the rest of it holds and the others in RAM.
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/flash_policy.hpp"
 #include "models/mistral5/residency.hpp"
 
+#include "models/mistral5/expert_source.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
 #include "models/mistral5/pass_plan.hpp"
@@ -46,6 +48,13 @@ namespace {
 // What the start takes after the plan beside the KV pool and the shared scratch (the experts' hand-off, the kernel modules
 // a first window loads): the pool's first pages map after it, above the VRAM reserve.
 constexpr uint64_t kModuleRoom = 256ull << 20;
+// Flash 422B (36 routed layers + optional MTP block at index 36): weighted by per-layer routing tail entropy,
+// with index 36 weighted high enough to keep all 512 MTP experts resident on the main card.
+constexpr float kLayerSlotWeightsFlash[37] = {
+    1.22f, 1.24f, 1.30f, 1.15f, 1.28f, 0.85f, 1.10f, 0.80f, 1.16f, 0.97f, 0.80f, 1.03f,
+    0.80f, 0.96f, 0.99f, 1.05f, 0.92f, 1.10f, 0.95f, 1.00f, 0.81f, 1.11f, 1.07f, 1.06f,
+    1.06f, 0.84f, 0.84f, 0.91f, 0.85f, 0.90f, 0.99f, 0.96f, 0.98f, 0.94f, 1.02f, 0.98f,
+    3.00f};
 // The tier's admission constants and kLayerSlotWeights live in pack.hpp so ExpertTier and TpExpertStore share them.
 
 bool automatic_placement(const model::LoadRequest& req) {
@@ -188,6 +197,7 @@ Mistral5Model::~Mistral5Model() {
         if (dctx_row_host_) cudaFreeHost(dctx_row_host_);
         if (dctx_host_) cudaFreeHost(dctx_host_);
         if (embd_host_) cudaFreeHost(embd_host_);
+        if (experts_fd_ >= 0 && experts_fd_ != fd_) platform::close_fd(experts_fd_);
         if (fd_ >= 0) platform::close_fd(fd_);
         return;
     }
@@ -204,6 +214,7 @@ Mistral5Model::~Mistral5Model() {
     if (dctx_host_) cudaFreeHost(dctx_host_);
     for (void* p : dev_[0]) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
+    if (experts_fd_ >= 0 && experts_fd_ != fd_) platform::close_fd(experts_fd_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -226,14 +237,22 @@ std::string& tensor_link_mode() {
 // The MTP head's tokens: --draft-vocab, else the shipped list (one for another vocabulary is skipped); `none` or no list
 // leaves the whole head. The list's leading multiple of 16 tokens (the most used first) get their rows on the card, gathered
 // from the head at attach.
-std::string read_draft_ids(int V, std::vector<int32_t>& ids, std::string& path, std::string& note) {
+std::string read_draft_ids(int V, std::vector<int32_t>& ids, std::string& path, std::string& note, int n_embd) {
     path = draft_vocab_file();
     ids.clear();
     note.clear();
     const bool given = !path.empty();
     if (path == "none") return "";
-    if (!given) path = platform::install_root() + "/data/draft-vocab/mistral5-mtp.txt";
-    if (const std::string e = spec::read_draft_vocab(path, given, V, V, 16, ids, note); !e.empty()) return "--draft-vocab " + path + ": " + e;
+    if (!given) {
+        const std::string dir = platform::install_root() + "/data/draft-vocab/";
+        uint64_t sz = 0;
+        if (n_embd == 5632 && platform::file_size(dir + "mistral5-flash-mtp.txt", sz) && sz > 0)
+            path = dir + "mistral5-flash-mtp.txt";
+        else
+            path = dir + "mistral5-mtp.txt";
+    }
+    if (const std::string e = spec::read_draft_vocab(path, given, V, V, 16, ids, note); !e.empty())
+        return "--draft-vocab " + path + ": " + e;
     ids.resize(ids.size() / 16 * 16);
     return "";
 }
@@ -251,7 +270,7 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     const int V = (int) pack_.geo.n_vocab;
     std::vector<int32_t> ids;
     std::string path, note;
-    if (const std::string e = read_draft_ids(V, ids, path, note); !e.empty()) {
+    if (const std::string e = read_draft_ids(V, ids, path, note, pack_.geo.n_embd); !e.empty()) {
         err = e;
         return false;
     }
@@ -429,8 +448,16 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
     w.layer = layer;
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
-    return (w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err)) &&
-           (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
+    const bool have_moe_norm = pack_.find(b + "moe_norm") != nullptr;
+    if (have_moe_norm) {
+        if (!(w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err))) return false;
+    } else if (b != "mtp.") {
+        err = b + "moe_norm is missing";
+        return false;
+    } else {
+        w.norm = nullptr;
+    }
+    return (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
            bf16(b + "moe_router", g.n_expert, E, reads, file, w.router, err) &&
            bf16(b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) && bf16(b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
@@ -478,6 +505,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     }
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return fail("cannot open " + path);
+    // Shared deltas read routed experts from base_pack's experts part; dense tensors stay on fd_.  Open the
+    // experts descriptor before plan_tp2 so the TP2 store's Config receives experts_fd_, not fd_.
+    ExpertSource expert_src;
+    if (!open_expert_source(pack_.experts_range, path, fd_, expert_src, err)) return fail(err);
+    experts_fd_ = expert_src.fd;
     const int file = reads.file_fd(fd_);
     if (tensor) return plan_tp2(req, reads, file);
     const int64_t E = g.n_embd, V = g.n_vocab;
@@ -588,8 +620,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    const program::VramReserve reserve =
-        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
+    const FlashPeerPolicy policy = resolve_flash_peer_policy(
+        g, req, (int) pack_.experts.size(), std::max(1, req.sessions), want, kv_ == KvFmt::Fp8,
+        models::kMistral5Reserve.mib);
+    const program::VramReserve reserve = policy.reserve;
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
     if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
@@ -645,6 +679,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.name = "mistral5";
     s.lead_quantizer = true;   // the decode experts' activations: bk::native_quantize_q8_1 (session_forward.cpp)
     s.n_layers = layers;
+    if (mtp_ && layers == g.n_moe + 1) s.peer_layers = g.n_moe;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
     s.n_embd = g.n_latent;
@@ -658,8 +693,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         lay.relu2 = g.clamp;
         s.layers.push_back(lay);
     }
-    s.path = req.paths.front();
-    s.fd = fd_;
+    // Shared deltas read routed experts from base_pack; dense tensors still use the delta fd_.
+    s.path = expert_source_path(pack_.experts_range, req.paths.front());
+    s.fd = experts_fd_;
     s.range = pack_.experts_range;
     s.gpus = req.gpus;
     s.diag_tier_ram = req.diag_tier_ram;
@@ -674,15 +710,26 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.vram_reserve_mib = reserve_mib_;   // the floor the tier's copies never grow into
     s.peer_reserve_mib = req.peer_reserve_mib;
     s.peer_reserves_mib = req.peer_reserves_mib;
-    s.peer_split = req.gpus.cards.size() > 2;   // with several second cards, each holds a share of every layer
-    // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources.
+    s.peer_split = req.gpus.cards.size() > 2;
+    s.peer_block_limit =
+        resolve_flash_peer_policy(g, req, layers, slots_, ctx_, kv_ == KvFmt::Fp8, models::kMistral5Reserve.mib)
+            .peer_ceiling;
+    if (s.peer_block_limit)
+        basalt::log::info(s.area.c_str(), "Flash peer ceiling: %d per target layer (%d layers, MTP on main)",
+                          s.peer_block_limit, s.peer_layers);
+    // Leave room on peer card(s) for zero-copy peer prefill workspace (and host VMM mapping on 2-card setups).
     if (req.gpus.cards.size() == 2 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
         req.peer_reserve_mib == model::flag_default::peer_reserve_mib && !req.resident_budget && s.diag_tier_ram < 0) {
-        const uint64_t unit = slot * layers;
-        const uint64_t bytes = unit * (g.n_expert + 1);   // one swap spare per layer
-        s.peer_prefill_reserve_bytes = core::host_vmm_peer_reserve(req.gpus.cards[1].device, req.peer_reserve_mib * kMiB, bytes, unit);
+        uint64_t extra = 0;
+        if (req.gpus.cards.size() == 2) {
+            const uint64_t unit = slot * layers;
+            const uint64_t bytes = unit * (g.n_expert + 1);   // one swap spare per layer
+            extra = core::host_vmm_peer_reserve(req.gpus.cards[1].device, req.peer_reserve_mib * kMiB, bytes, unit);
+        }
+        const uint64_t peer_work = PromptPath::peer_reserve_bytes(g);
+        s.peer_prefill_reserve_bytes = std::max(extra, peer_work);
         if (s.peer_prefill_reserve_bytes)
-            basalt::log::info(s.area.c_str(), "peer headroom for prompt copies: %.1f MiB extra",
+            basalt::log::info(s.area.c_str(), "peer headroom for zero-copy prompt prefill: %.1f MiB extra",
                               (double) s.peer_prefill_reserve_bytes / kMiB);
     }
     s.expert_cache = req.expert_cache;
@@ -699,6 +746,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.shared_ram_ok = true;  // pool replicas may share one canonical RAM expert region (ExpertTier gates it)
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
+    else if (layers == (int) std::size(kLayerSlotWeightsFlash) || layers == (int) std::size(kLayerSlotWeightsFlash) - 1)
+        s.layer_weights.assign(std::begin(kLayerSlotWeightsFlash), std::begin(kLayerSlotWeightsFlash) + layers);
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
@@ -748,7 +797,7 @@ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
     };
     size_t max_b = 0;
     auto check_m = [&](const Mx8& m) {
-        if (fits(m)) max_b = std::max(max_b, mx8_bytes(m.rows, m.K));
+        if (fits(m)) max_b = std::max<uint64_t>(max_b, mx8_bytes(m.rows, m.K));
     };
     for (const BlockWeights& b : blocks_[rank]) {
         if (b.b.kind == Kind::Mlp) check_m(b.down);

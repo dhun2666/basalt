@@ -4,6 +4,7 @@
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/residency.hpp"
 
+#include "models/mistral5/expert_source.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -81,7 +82,14 @@ bool Mistral5Model::draft_vocab_tp2(std::string& err) {
         err = "--gpu-mode tensor with MTP requires a subset draft vocabulary (omit --draft-vocab none)";
         return false;
     }
-    if (!given) path = platform::install_root() + "/data/draft-vocab/mistral5-mtp.txt";
+    if (!given) {
+        const std::string dir = platform::install_root() + "/data/draft-vocab/";
+        uint64_t sz = 0;
+        if (pack_.geo.n_embd == 5632 && platform::file_size(dir + "mistral5-flash-mtp.txt", sz) && sz > 0)
+            path = dir + "mistral5-flash-mtp.txt";
+        else
+            path = dir + "mistral5-mtp.txt";
+    }
     const int V = (int) pack_.geo.n_vocab;
     std::vector<int32_t> ids;
     std::string note;
@@ -203,7 +211,6 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     std::string err;
     const Geometry& g = pack_.geo;
     if (req.gpus.cards.size() != 2) return fail("--gpu-mode tensor requires exactly 2 GPUs");
-    if (req.sessions > 1) return fail("--gpu-mode tensor supports --max-running 1 only");
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
@@ -219,6 +226,20 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         (g.gdp.out_cols() % 256) != 0 || ((g.n_head * g.head_dim) % 256) != 0 || (g.n_latent % 4) != 0)
         return fail("pack geometry is not divisible for gpu-mode tensor");
 
+    const int64_t E = g.n_embd, V = g.n_vocab, LT = g.n_latent;
+    // The Flash 422B draft head is supported by the 5632-wide 2-bit screen kernel; keep MTP active for Flash too.
+    const bool mtp_ok = g.mtp_layers > 0 && bk::mx_screen_supported((int) E);
+    const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2 && mtp_ok;
+    if (g.mtp_layers > 0 && req.spec >= 2 && !mtp_ok) {
+        basalt::log::warn("basalt mistral5",
+                          "tensor mode: MTP draft disabled because the 2-bit draft screen does not support width %d",
+                          (int) E);
+        if (pack_.experts.size() > (size_t) g.n_moe) pack_.experts.resize((size_t) g.n_moe);
+    }
+    if (req.spec >= 2 && g.mtp_layers > 0 && !mtp_ok) {
+        basalt::log::info("basalt mistral5", "tensor mode: running without MTP drafting for this width");
+    }
+
     dev1_ = req.gpus.cards[1].device;
     if (dev1_ == device_) return fail("--gpu-mode tensor requires two distinct CUDA devices");
     tp2_ = true;
@@ -233,14 +254,14 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     if (!bk::tp_link_choose(device_, dev1_, tensor_link_mode(), tp_link_, err)) return fail(err);
 
     // Allocate decode (and MTP) TpSync pairs up front so their mailboxes are accounted for in free VRAM.
-    // Decode max_f32_elems = 131072 (>= 65536 enables head top-k inbox; holds up to 32 rows x (3072 + 768) = 122880 floats).
-    // Side-stream latent AR sync (tp_lat_) holds up to 32 rows x 768 = 24576 floats (128 KiB/card).
-    if (!bk::tp_sync_alloc(tp_dec_, device_, dev1_, 131072, 0, tp_link_, err, false, false, /*words=*/true)) return fail(err);
-    if (!bk::tp_sync_alloc(tp_lat_, device_, dev1_, 32768, 0, tp_link_, err)) return fail(err);
-    const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
-    if (want_mtp && !bk::tp_sync_alloc(tp_mtp_, device_, dev1_, 4096, 0, tp_link_, err)) return fail(err);
+    // The fixed upstream sizes were sized for Nano (32 rows x (3072 + 768)); scale by the local geometry.
+    const int64_t dec_elems = std::max<int64_t>(131072, (int64_t) kSoloRows * (E + LT));
+    const int64_t lat_elems = std::max<int64_t>(32768, (int64_t) kSoloRows * LT);
+    if (!bk::tp_sync_alloc(tp_dec_, device_, dev1_, (int) dec_elems, 0, tp_link_, err, false, false, /*words=*/true)) return fail(err);
+    if (!bk::tp_sync_alloc(tp_lat_, device_, dev1_, (int) lat_elems, 0, tp_link_, err)) return fail(err);
+    const int64_t mtp_elems = std::max<int64_t>(4096, (int64_t) kSoloRows * (E + LT));
+    if (want_mtp && !bk::tp_sync_alloc(tp_mtp_, device_, dev1_, (int) mtp_elems, 0, tp_link_, err)) return fail(err);
 
-    const int64_t E = g.n_embd, V = g.n_vocab;
     // Token embedding MUST reside in portable mapped host RAM so both GPUs read it directly.
     {
         const TensorRef* t = pack_.find("token_embd");
@@ -379,8 +400,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
             return fail("tensor-mode sharded draft head 2-bit screen out of VRAM");
     }
 
-    // one slot: its verification window (kSoloRows drafting kMaxDrafts) sizes the head's rows
-    slots_ = 1;
+    // Tensor mode keeps slots on one shared sequence of scratch buffers and runs their windows in turn.
+    // The verify window comes from the shared verify_window_rows() helper (0.11 234cf8986).
+    slots_ = std::max(1, req.sessions);
     batch_rows_ = 0;
     verify_rows_ = verify_window_rows(req, drafts_);
     // the main head's 2-bit verify proxy, split as the head is
@@ -433,20 +455,21 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     program::log_vram_reserve("basalt mistral5", reserve);
     reserve_mib_ = reserve.mib;
 
-    // KV pool on each rank: replicated tiny MQA KV+idx cells + halved GDP states (skipping logits from VMM fixed region).
-    const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want + (4ull << 20);
+    // KV pool on each rank: replicated tiny MQA KV+idx cells + halved GDP states per slot (skipping logits from VMM fixed region).
+    const uint64_t slots = (uint64_t) slots_;
+    const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want * slots + slots * (4ull << 20);
     const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
-    kv_pool_[0].pool.set_budget(cells + slot_fixed + (4ull << 20));
-    kv_pool_[1].pool.set_budget(cells + slot_fixed + (4ull << 20));
-    const uint64_t logits_r0 = (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;   // striped: + r0_logits_
-    const uint64_t logits_r1 = (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
+    kv_pool_[0].pool.set_budget(cells + slots * slot_fixed + (4ull << 20));
+    kv_pool_[1].pool.set_budget(cells + slots * slot_fixed + (4ull << 20));
+    const uint64_t logits_r0 = slots * (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;   // striped: + r0_logits_
+    const uint64_t logits_r1 = slots * (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
     const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
                                             /*need_draft_logits=*/false);
     const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
                                             /*need_draft_logits=*/false);
-    const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
-    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kTpModuleRoom;
-    const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kTpModuleRoom;
+    const uint64_t vhead_scr_b = slots * ((vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0);
+    const uint64_t need0 = cells + slots * slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kTpModuleRoom;
+    const uint64_t need1 = cells + slots * slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kTpModuleRoom;
 
     if (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1) {
         return {model::Status::Error,
@@ -473,9 +496,11 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     ecfg.n_ff_exp = g.n_ff_exp;
     ecfg.clamp = g.clamp;
     ecfg.window_rows = window_rows();
+    ecfg.sessions = slots_;
     ecfg.slot_bytes = slot;
-    ecfg.fd = fd_;
-    ecfg.path = req.paths.front();
+    // Shared deltas (meta.base_pack) read routed experts from the base pack's experts part through experts_fd_,
+    // never the delta's dense fd_ / path.  model.cpp opens experts_fd_ before plan_tp2 runs.
+    set_tp_expert_source(ecfg, pack_.experts_range, req.paths.front(), experts_fd_);
     ecfg.experts_range = pack_.experts_range;
     ecfg.layers = pack_.experts;
     ecfg.expert_profile = req.expert_profile;
@@ -491,11 +516,14 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     // Automatic copies can use the unbacked KV tail past the default context; Session::ensure_tp2 lends segments back
     // as the conversation grows (matching one-card ExpertTier).
     uint64_t lendable = 0;
-    if (want > kDefaultContext &&
+    if (slots_ == 1 && want > kDefaultContext &&
         automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram))
         lendable = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) (want - kDefaultContext);
     ecfg.need_r0 = need0 - lendable;
     ecfg.need_r1 = need1 - lendable;
+    // Mistral 5 Flash's experts section is 206.4 GiB; pinning all of it in a 245 GiB host alongside the rest of
+    // the engine is not viable.  Map it read-only and let both 96 GB cards hold the resident slots.
+    ecfg.file_backed = (E > 4096);
     ecfg.layer_weights = tp_layer_slot_weights(ecfg.n_layers);
     if (g.mtp_layers > 0 && ecfg.n_layers == g.n_moe) {
         ecfg.profile_layers = g.n_moe + 1;
@@ -604,10 +632,13 @@ model::Result Mistral5Model::attach_tp2(std::vector<std::unique_ptr<model::Model
     if (!dp0 || !dp1) return {model::Status::Error, "mistral5: " + (!dp0 ? de0 : de1)};
 
     if (!shared_init_tp2(err)) return {model::Status::Error, "mistral5: " + err};
-    auto s = make_session(*this, err);
-    if (!s) return {model::Status::Error, "mistral5: " + err};
-    sessions.push_back(std::move(s));
-    if (model::Result r = sessions.front()->prepare(); !r.ok()) return r;
+    for (int i = 0; i < slots_; ++i) {
+        auto s = make_session(*this, err, i);
+        if (!s) return {model::Status::Error, "mistral5: " + err};
+        sessions.push_back(std::move(s));
+    }
+    for (auto& x : sessions)
+        if (model::Result r = x->prepare(); !r.ok()) return r;
     return {};
 }
 

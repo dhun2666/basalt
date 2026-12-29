@@ -1,6 +1,7 @@
 // src/model/batch_check.cpp - the batch conformance check (batch_check.hpp): solo windows against the same windows batched.
 #include "basalt/model/batch_check.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/clock.hpp"
 
 #include <algorithm>
@@ -336,6 +337,7 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
                 if (!r0.ok()) return r0;
                 Job* const cj = &cur;
                 th = std::thread([cj] {
+                    (void) basalt::platform::pin_current_thread_to_helper_cpus();
                     cj->res = cj->peers[0]->decode_batch_stage1(cj->peers.data(), cj->reqs.data(), (int) cj->peers.size());
                 });
             }
@@ -369,6 +371,7 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         Result res;
         std::atomic<bool> done{false};
         std::thread worker([&] {   // (a session makes its own card current for a prompt read, on any thread)
+            (void) basalt::platform::pin_current_thread_to_helper_cpus();
             for (int64_t at = 0; at < (int64_t) lp.size() - 1 && res.ok();) {   // chunk by chunk, as a batch admission reads
                 const int64_t end = std::min<int64_t>((int64_t) lp.size() - 1, (at / chunk + 1) * chunk);
                 PrefillRequest p;

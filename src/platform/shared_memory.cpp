@@ -1,5 +1,6 @@
 // src/platform/shared_memory.cpp - cross-process kernel-backed shared memory region.
 #include "basalt/platform/shared_memory.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/clock.hpp"
 
 #include <algorithm>
@@ -238,6 +239,7 @@ std::unique_ptr<SharedMemoryRegion> SharedMemoryRegion::open_or_attach(const std
                 const int wfd = reg->impl_->wake_pipe[0];
                 const int sfd = reg->impl_->memfd;
                 reg->impl_->server_thread = std::thread([lfd, wfd, sfd] {
+                    (void) pin_current_thread_to_helper_cpus();
                     pollfd pfds[2] = {{lfd, POLLIN, 0}, {wfd, POLLIN, 0}};
                     while (true) {
                         const int r = poll(pfds, 2, -1);

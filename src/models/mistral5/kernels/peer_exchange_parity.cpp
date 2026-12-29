@@ -74,7 +74,7 @@ void test_peer_exchange() {
     cudaDeviceEnablePeerAccess(0, 0);
     cudaSetDevice(0);
     (void) cudaGetLastError();   // an access that was enabled before is not an error here
-    for (const int width : {1024, 3072}) {
+    for (const int width : {1024, 1536, 3072}) {
         const int rows_list[] = {1, 3, 8, 16, 17, 33, 64, 65, 100, 128};
         // main card (device 0)
         cudaSetDevice(0);
@@ -252,7 +252,7 @@ void test_peer_return() {
     cudaHostAlloc((void**) &lost, 4, cudaHostAllocPortable | cudaHostAllocMapped);
     *lost = 0;
     enable_peer_access(0, 1);
-    for (const int width : {768, 1024, 3072}) {
+    for (const int width : {768, 1024, 1536, 3072}) {
         cudaSetDevice(0);
         float* back = nullptr;
         unsigned long long* done = zeros<unsigned long long>(kPeerFlagStride);
@@ -283,7 +283,9 @@ void test_peer_return() {
                     for (const int32_t p : picked) in[(size_t) p] = 1;
                     cudaSetDevice(0);
                     cudaMemset(back, 0xab, (size_t) kPeerPairs * width * 4);
-                    cudaMemset(done, 0, 8);
+                    expect(cudaMemset(done, 0, 8) == cudaSuccess, "initialize completion flag");
+                    // The next writer is a different GPU. Its stream does not wait on device zero.
+                    expect(cudaDeviceSynchronize() == cudaSuccess, "complete receiver reset before peer writes");
                     cudaSetDevice(1);
                     ++count;
                     cudaMemcpy(last, &count, 8, cudaMemcpyHostToDevice);
@@ -322,7 +324,11 @@ void test_peer_return() {
                                 }
                         }
                     }
-                    if (host(done, 1)[0] != count) ++bad_flag;
+                    const auto observed=host(done, 1)[0];
+                    if (observed != count) {
+                        std::fprintf(stderr, "width=%d rows=%d entries=%d graph=%d expected=%llu got=%llu\n",width,rows,entries,int(graph),count,observed);
+                        ++bad_flag;
+                    }
                     ++trials;
                 }
         }
@@ -335,7 +341,9 @@ void test_peer_return() {
             const std::vector<float> oh = host(out, (size_t) kPeerPairs * width);
             cudaSetDevice(0);
             cudaMemset(back, 0xab, (size_t) kPeerPairs * width * 4);
-            cudaMemset(done, 0, 8);
+            expect(cudaMemset(done, 0, 8) == cudaSuccess, "initialize completion flag");
+            // The next writer is a different GPU. Its stream does not wait on device zero.
+            expect(cudaDeviceSynchronize() == cudaSuccess, "complete receiver reset before peer writes");
             cudaSetDevice(1);
             ++count;
             cudaMemcpy(last, &count, 8, cudaMemcpyHostToDevice);

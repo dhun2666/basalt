@@ -2,6 +2,7 @@
 #include "basalt/core/file_reads.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -124,6 +125,7 @@ void FileReads::complete(const Blob& blob, bool ok) {
 }
 
 void FileReads::run() {
+    (void) platform::pin_current_thread_to_helper_cpus();
     std::unique_lock<std::mutex> lk(mu_);
     for (;;) {
         cv_.wait(lk, [&] { return quit_ || ready_; });

@@ -11,6 +11,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "models/inkling2/model.hpp"
 
@@ -321,7 +322,10 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
     if (count.low > 0) count = {count.low};
     p.pool = std::make_unique<cpu::ExpertPool>(count, affinity);
     *p.bell = CpuBell{};
-    p.server = std::thread([&p] { p.serve(); });
+    p.server = std::thread([&p] {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
+        p.serve();
+    });
     {   // published once everything it touches is live
         std::lock_guard<std::mutex> lk(g_live_mu);
         g_owner = &p;

@@ -184,7 +184,7 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     // The second cards (model::PeerHooks): each owns a block of layers and holds that block's second-card homes, so every
     // layer has one. They open here, before the prompt buffers and the RAM reading below, so the RAM tier sees their host
     // buffers; a card that would hold nothing is refused there, not left idle.
-    layer_card_.assign((size_t) n_layers_, 0);
+    layer_card_.assign((size_t) n_layers_, -1);
     peer_rows_ = h_rows;
     main_homes_ = p.main_homes;
     peer_compact_ = false;

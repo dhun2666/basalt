@@ -5,6 +5,7 @@
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -26,6 +27,7 @@ void back_pages(uint8_t* p, uint64_t bytes) {
     std::vector<std::thread> pool;
     for (unsigned t = 0; t < n; ++t)
         pool.emplace_back([=] {
+            (void) basalt::platform::pin_current_thread_to_helper_cpus();
             for (uint64_t s = t; s < slices; s += n) {
                 const uint64_t end = std::min(bytes, (s + 1) * kSlice);
                 for (uint64_t off = s * kSlice; off < end; off += kPage) p[off] = 0;

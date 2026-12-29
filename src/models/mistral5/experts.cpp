@@ -1,3 +1,7 @@
+#ifdef __linux__
+#include <sched.h>
+#include <unistd.h>
+#endif
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/decode_copies.hpp"
@@ -507,7 +511,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
                                       g.n_expert, copy_blob, uniform_blobs};
     if (decode_copies_eligible(copy_cfg)) p.copies.enable(copy_blob);
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
-    p.server = std::thread([&p] { p.serve(); });
+    p.server = std::thread([&p] {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
+        p.serve();
+    });
     if (!p.off)
         basalt::log::info("basalt mistral5", "experts: all on the card (doorbell standby)");
     else
@@ -602,6 +609,10 @@ void TierExperts::ring(int l, int rows, const float* x, cudaStream_t stream) {
 }
 
 bool TierExperts::peer() const { return impl_->tier->peer() != nullptr; }
+
+bool TierExperts::direct_layer(int layer) const {
+    return layer >= 0 && impl_->direct_on && layer < impl_->pd->layers();
+}
 
 void TierExperts::ring_peer(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;

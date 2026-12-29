@@ -380,6 +380,36 @@ class ModelFile:
                 raise ValueError(f"{path}: section {name} names a part the pack does not have")
             self.sections[name] = (off, size, digest)
             self.part_of[name] = pt
+        # a meta section that runs past its file is left to config check, which reports it without reading it
+        if "meta" in self.sections and self.at("meta")[1] + self.at("meta")[2] <= os.path.getsize(self.at("meta")[0]):
+            try:
+                meta_obj = json.loads(self.read("meta"))
+            except Exception:
+                meta_obj = {}
+            bp = meta_obj.get("base_pack") if isinstance(meta_obj, dict) else None
+            if isinstance(bp, str) and bp:
+                bpath = bp if os.path.isabs(bp) else os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(path)), bp))
+                base = ModelFile(bpath, versions=versions, one_file=False)
+                bsecs = meta_obj.get("base_sections") or {}
+                part_idx_map: dict[int, int] = {}
+                for bname, (boff, bsize, bdig) in base.sections.items():
+                    if bname in self.sections:
+                        continue
+                    spec = bsecs.get(bname) if isinstance(bsecs, dict) else None
+                    if isinstance(spec, dict):
+                        if "bytes" in spec and int(spec["bytes"]) != bsize:
+                            raise ValueError(f"{path}: base_pack section {bname} size mismatch")
+                        if "sha256" in spec and bytes.fromhex(spec["sha256"]) != bdig:
+                            raise ValueError(f"{path}: base_pack section {bname} sha256 mismatch")
+                    bpt = base.part_of[bname]
+                    if bpt not in part_idx_map:
+                        part_idx_map[bpt] = len(self.parts)
+                        self.parts.append(base.parts[bpt])
+                        self.part_bytes.append(bsize)
+                    else:
+                        self.part_bytes[part_idx_map[bpt]] += bsize
+                    self.sections[bname] = (boff, bsize, bdig)
+                    self.part_of[bname] = part_idx_map[bpt]
 
     @property
     def total_bytes(self) -> int:

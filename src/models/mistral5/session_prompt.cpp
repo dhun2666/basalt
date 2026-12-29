@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "models/mistral5/decode_copies_state.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
@@ -185,8 +186,9 @@ int Session::prefill_alone_rows() const {
 
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
 
-// Keep the prompt path stable across placement changes. Chunks and windows round differently.
+// A direct peer executes its resident experts, so its crossover counts only the remaining staging traffic.
 int Session::chunk_from() const {
+    if (!m_.tp2() && m_.experts()->peer()) return prompt_->chunk_from_rows();
     return prompt_chunk_from(m_.tp2() && !m_.experts_off(), m_.prompt_peer_windows(), kRows);
 }
 
@@ -349,6 +351,14 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     const uint64_t room = ImageEncoder::region_bytes(m_.geo(), pic.plan.cols, pic.plan.rows);
     if (m_.tp2()) {
         TpExpertStore* ex = m_.tp_experts();
+        const core::OnDevice on(m_.device(0));
+        bool synced[2] = {};
+        m_.tp_worker().run_pair([&] { synced[0] = cudaStreamSynchronize(stream_) == cudaSuccess; },
+                                [&] { synced[1] = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
+        if (!ex || !synced[0] || !synced[1] || m_.tp_timed_out_any()) {
+            m_.tp_recover_or_exit(2000);
+            return {model::Status::Error, "mistral5: tensor-mode image preflight failed"};
+        }
         size_t free_b = 0, total_b = 0;
         const uint64_t floor_b = ex->free_floor();
         const auto st = core::gpu_mem_info(&free_b, &total_b);
@@ -360,14 +370,18 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             return {};
         }
         std::string rerr;
+        bool lent = true;
         const int rc = tp_vision_encode_with_borrow(
             st == cudaSuccess, free_b, floor_b, room,
             [&] {
-                cudaStreamSynchronize(stream_);
-                ex->lend(room, 0, m_.tp_worker(), /*allow_mtp=*/true);
+                lent = ex->lend(room, 0, m_.tp_worker(), /*allow_mtp=*/true);
             },
-            [&] { return enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err); },
-            [&] { return ex->reclaim(m_.tp_worker(), rerr, true); });
+            [&] {
+                if (!lent) { err = "cannot borrow room for the image encoder"; return false; }
+                try { return enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err); }
+                catch (const std::exception& e) { err = e.what(); return false; }
+            },
+            [&] { return ex->reclaim(m_.tp_worker(), rerr, true) && !ex->failed(rerr); });
         if (rc == 2) return {model::Status::Error, "mistral5: " + rerr};
         if (rc != 0) return {model::Status::Error, "mistral5: " + err};
         return {};
@@ -449,8 +463,10 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks& callbacks) {
+    if (!rows || n_rows < 1 || pos < 0) return {model::Status::Error, "mistral5: invalid picture rows or position"};
+    if (pos > m_.context() - n_rows) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
+    if (stale_ && pos > 0) return stale();
     if (m_.tp2()) {
-        if (stale_ && pos > 0) return stale();
         const int64_t need = pos + n_rows;
         int fit0 = -1, fit1 = -1;
         if (n_rows >= 1 && need <= m_.context() && need > backed_) {
@@ -470,27 +486,9 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
         hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
-        const int E = g_.n_embd;
-        for (int t0 = 0; t0 < n_rows;) {
-            const int n = std::min(w_.R, n_rows - t0);
-            if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-            if (!forward_tp2(nullptr, n, pos + t0, 0, 0, err, false, false, rows + (size_t) t0 * E))
-                return {model::Status::Error, "mistral5: " + err};
-            hist_.insert(hist_.end(), (size_t) n, g_.img_token);
-            t0 += n;
-        }
-        head_rows_ = 0;
-        head_full_ = true;
-        bool s0 = false, s1 = false;
-        m_.tp_worker().run_pair([&] { s0 = cudaStreamSynchronize(stream_) == cudaSuccess; },
-                                [&] { s1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
-        if (!s0 || !s1) return {model::Status::Error, "mistral5: the picture failed"};
-        stale_ = false;
+        if (!prefill_embeddings_tp2(rows, n_rows, pos, err)) return {model::Status::Error, "mistral5: " + err};
         return {};
     }
-    if (stale_ && pos > 0) return stale();
-    if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
-    if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
     if (model::Result b = ensured(pos + n_rows); !b.ok()) return b;
     std::string err;
     stale_ = true;

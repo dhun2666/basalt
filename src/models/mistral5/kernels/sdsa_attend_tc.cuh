@@ -125,7 +125,7 @@ struct AttnTcSmem {
     float m[MAX_H], l[MAX_H], alpha[MAX_H];
 };
 static_assert(sizeof(AttnTcSmem<8>) <= 24576, "AttnTcSmem<8> must fit 4 CTAs/SM in 100 KiB");
-static_assert(sizeof(AttnTcSmem<kSdsaMaxHeads>) <= 32768, "AttnTcSmem<16> must fit 3 CTAs/SM in 100 KiB");
+static_assert(sizeof(AttnTcSmem<kSdsaMaxHeads>) <= 49152, "AttnTcSmem must fit in 48 KiB opt-in shared memory");
 
 template <KvFmt F>
 __device__ __forceinline__ void tc_quant_q4(float4 v, float inv, uint32_t& packed, float4& deq, float qsc) {

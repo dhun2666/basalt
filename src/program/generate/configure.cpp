@@ -6,6 +6,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/builtin.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/options.hpp"
 
@@ -18,6 +19,8 @@ namespace basalt::program::generate {
 namespace cli = basalt::program::cli;
 
 int run(int argc, char** argv) {
+    // Before any start-up path pins a thread: the helper mask is derived from the CPUs this process started with.
+    basalt::platform::capture_initial_affinity();
     basalt::models::register_builtin_models();
     std::unique_ptr<basalt::program::CommonOptions> options;
     const basalt::model::ModelAdapter* adapter = nullptr;

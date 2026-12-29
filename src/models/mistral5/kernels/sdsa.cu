@@ -15,6 +15,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -448,10 +451,11 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
                                            (((size_t) slice * chunks * kSdsaMaxHeads * sizeof(Part) + 255) & ~(size_t) 255));
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
+    const int htiles = (heads + kAttnHeadTile - 1) / kAttnHeadTile;
+    const bool h8 = heads <= 8;
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
-        const dim3 agrid((unsigned) chunks, (unsigned) n);
-        const bool h8 = heads <= 8;
+        const dim3 agrid((unsigned) chunks, (unsigned) n, (unsigned) htiles);
         switch (c.fmt) {
             case KvFmt::Fp8:
                 if (h8)
@@ -534,14 +538,22 @@ void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos,
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
-    if (heads != kIdxHeads) basalt::throw_runtime("mistral5 idx_scores: the indexer has 4 heads");
+    if (heads != 4 && heads != 8) basalt::throw_runtime("mistral5 idx_scores: expected 4 or 8 heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = idx_stride(c);
     if (rows <= 8) {
+        const int kDecScoreRows = 16 / heads;
         const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys),
                         (unsigned) ((rows + kDecScoreRows - 1) / kDecScoreRows));
-        bk::launch_pdl(idx_scores_decode_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
+        bk::launch_pdl(heads == 8 ? idx_scores_decode_kernel<8> : idx_scores_decode_kernel<4>, grid,
+                       dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
                        scores, ld);
+    } else if (heads == 8) {
+        constexpr int tile_rows = kScoreWarps * 2;
+        const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys),
+                        (unsigned) ((rows + tile_rows - 1) / tile_rows));
+        bk::launch_pdl(idx_scores_flash_kernel<8>, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k,
+                       c.idx, cs, scores, ld);
     } else {
         // A block runs several tiles of one group of rows (its queries are converted once, and the next tile's keys come in under
         // the MMAs of this one), but a launch with few tiles still gets a block each, up to two a multiprocessor.
@@ -671,23 +683,32 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     if (heads > kSdsaMaxHeads) basalt::throw_runtime("mistral5 sdsa_attend_rows: too many heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
-    const bool h8 = heads <= 8;
+    const int htiles = (heads + kAttnHeadTile - 1) / kAttnHeadTile;
+    const dim3 rgrid((unsigned) rows, (unsigned) htiles);
+    // Fp8/Int8 rows run on the SM120 tensor-core whole-row kernels (short rows fall back inside the wrapper); Bf16
+    // keeps the SIMT whole-row kernel. A TC tile covers up to 16 heads; Flash's 32 heads run two tiles, each with its
+    // head offset applied to q/out and the full row stride passed as `heads`.
+    const auto tc_rows = [&](auto fmt_tag) {
+        constexpr KvFmt F = decltype(fmt_tag)::value;
+        if (heads <= 8) {
+            launch_attend_rows_tc<F, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
+        } else if (heads <= 16) {
+            launch_attend_rows_tc<F, 16>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
+        } else if (heads == 32) {
+            launch_attend_rows_tc<F, 16>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
+            launch_attend_rows_tc<F, 16>(q + (size_t) 16 * kSdsaHeadDim, ld_q, pos, sel, rows, heads, top_k, scale, c.kv,
+                                         cs, out + (size_t) 16 * kSdsaHeadDim, st);
+        } else {
+            attend_rows_kernel<F><<<rgrid, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs,
+                                                                   out, 0);
+        }
+    };
     switch (c.fmt) {
-        case KvFmt::Fp8:
-            if (h8) launch_attend_rows_tc<KvFmt::Fp8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
-            else launch_attend_rows_tc<KvFmt::Fp8, kSdsaMaxHeads>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
-            break;
-        case KvFmt::Int8:
-            if (h8) launch_attend_rows_tc<KvFmt::Int8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
-            else launch_attend_rows_tc<KvFmt::Int8, kSdsaMaxHeads>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
-            break;
+        case KvFmt::Fp8: tc_rows(std::integral_constant<KvFmt, KvFmt::Fp8>{}); break;
+        case KvFmt::Int8: tc_rows(std::integral_constant<KvFmt, KvFmt::Int8>{}); break;
         case KvFmt::Bf16:
-            if (h8)
-                attend_rows_kernel<KvFmt::Bf16, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads,
-                                                                                             top_k, scale, c.kv, cs, out, 0);
-            else
-                attend_rows_kernel<KvFmt::Bf16, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
-                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+            attend_rows_kernel<KvFmt::Bf16><<<rgrid, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+                                                                            c.kv, cs, out, 0);
             break;
     }
     check("sdsa_attend_rows");

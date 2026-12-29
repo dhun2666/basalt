@@ -1,6 +1,6 @@
 // The batch indexer against independent decode calls and a CPU oracle with exactly representable dots.
-void test_idx_segs(cudaStream_t st, bool bench) {
-    constexpr int H = 4, K = 2048;
+void test_idx_segs(cudaStream_t st, bool bench, int H) {
+    constexpr int K = 2048;
     struct Slot { int rows, visible, keys; };
     const auto run = [&](const std::vector<Slot>& slots, bool reorder, bool tiled) {
         const int count = (int) slots.size();
@@ -160,5 +160,6 @@ void test_idx_segs(cudaStream_t st, bool bench) {
 void test_idx_selection(cudaStream_t st, bool bench) {
     test_idx_topk_parity(st);
     test_idx_topk_mixed_depth(st);
-    test_idx_segs(st, bench);
+    test_idx_segs(st, bench, 4);
+    test_idx_segs(st, bench, 8);
 }

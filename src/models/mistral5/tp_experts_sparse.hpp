@@ -7,6 +7,7 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +36,7 @@ inline bool enable_sparse_down(int NL, int NE, int width, int n_ff_exp, const st
     ths.reserve((size_t) n_thr);
     for (int t = 0; t < n_thr; ++t) {
         ths.emplace_back([&] {
+            (void) basalt::platform::pin_current_thread_to_helper_cpus();
             for (;;) {
                 const int l = next_l.fetch_add(1, std::memory_order_relaxed);
                 if (l >= NL) break;

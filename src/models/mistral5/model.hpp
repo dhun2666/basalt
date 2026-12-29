@@ -115,7 +115,7 @@ public:
     model::PeerHooks* peer() const override;
 
     const Pack& pack() const { return pack_; }
-    int fd() const { return fd_; }   ///< the pack's descriptor, for positional reads through the file cache
+    int experts_fd() const { return experts_fd_; }   ///< the descriptor owning the experts section
     /// The adapters served beside the weights; null: none.
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const Geometry& geo() const { return pack_.geo; }
@@ -320,7 +320,7 @@ private:
     const float* output_norm_[2] = {};
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
-    int device_ = 0, fd_ = -1;
+    int device_ = 0, fd_ = -1, experts_fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
     bool prompt_peer_windows_ = false;
@@ -351,7 +351,7 @@ std::string& draft_vocab_file();
 /// --diag-tensor-link p2p|host (empty: p2p when the cards reach each other), set while the flags are read.
 std::string& tensor_link_mode();
 /// A session over `model`; null with `err` set.
-std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
+std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err, int slot = 0);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
@@ -391,7 +391,8 @@ uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts,
                      int expert_cache, uint64_t free, uint64_t reserve);
 /// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
 /// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.
-std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& path, std::string& note);
+std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& path, std::string& note,
+                              int n_embd = 0);
 /// The device bytes the MTP head takes beside the weights: the draft head's rows, their map and the spare rows' staging
 /// (`ids` tokens in the list, 0 for the whole head, which takes no rows of its own) and the 2-bit copy of its rows.
 uint64_t draft_head_bytes(const Geometry& g, size_t ids);

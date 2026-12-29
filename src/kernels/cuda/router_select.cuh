@@ -7,7 +7,7 @@ __device__ __forceinline__ float sqrt_softplus(float x) {
 }
 
 __device__ __forceinline__ float score(float x, int gate) {
-    return gate == 0 ? sqrt_softplus(x) : gate == 1 ? 1.f / (1.f + expf(-x)) : x;
+    return gate == 0 ? sqrt_softplus(x) : (gate == 1 || gate == 3) ? 1.f / (1.f + expf(-x)) : x;
 }
 
 // Shared memory of one token's selection.
@@ -40,7 +40,8 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     float s = 0.f, b = -INFINITY;
     if (kSigmoid10 || e < n_expert) {
         s = score(logits[e], gate);
-        b = bias ? s + bias[e] : s;
+        const float key = gate == (int) RouterGate::SigmoidLogitBias ? logits[e] : s;
+        b = bias ? key + bias[e] : key;
         if (kPrior && held.held(e)) b += prior;
         if (isnan(b)) { b = -INFINITY; s = 0.f; }
     }

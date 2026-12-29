@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_ring.cpp - Session expert ring and file reads, the CPU share and plan, share layers and the away staging, and the zero-copy checks.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/platform/cpu.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -350,7 +351,10 @@ void Session::ring_start(int tl, int R) {
     const int dev = m_.card_device(card_);   // bound to the card whose tier this ring copies onto
     if (!ring_thr_.joinable()) {
         ring_stop_ = false;
-        ring_thr_ = std::thread([this, dev] { ring_worker(dev); });
+        ring_thr_ = std::thread([this, dev] {
+            (void) basalt::platform::pin_current_thread_to_helper_cpus();
+            ring_worker(dev);
+        });
     }
     {
         std::unique_lock<std::mutex> lk(ring_m_);
@@ -487,6 +491,7 @@ bool Session::plan_cpu(int tl, int R, const std::vector<int32_t>& by_off, const 
     }
     n_cpu_exp_ += (int64_t) s.jobs.size();
     s.th = std::thread([this, tl, &s, L, tc = now_ms()] {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
         const kernels::cpu::NativeFmt& f = tier_->fmt(tl);
         for (size_t i = 0; i < s.act_tokens.size(); ++i)
             kernels::cpu::native_quant_act(f, cpu_x_ + (size_t) s.act_tokens[i] * L, cpu_act_ + i * kernels::cpu::kNativeActBytes);

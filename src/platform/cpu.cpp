@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -314,6 +315,28 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     return SetThreadGroupAffinity(th.native_handle(), &affinity, nullptr) != 0;
 }
 
+void capture_initial_affinity() {}
+
+std::vector<int> helper_thread_cpus() { return {}; }
+
+bool pin_current_thread_to_cpus(const std::vector<int>& cpus) {
+    if (cpus.empty() || cpus.front() < 0) return false;
+    const int group = cpus.front() / 64;
+    if (group >= GetActiveProcessorGroupCount()) return false;
+    GROUP_AFFINITY affinity{};
+    affinity.Group = static_cast<WORD>(group);
+    for (int cpu : cpus) {
+        if (cpu < 0 || cpu / 64 != group) return false;
+        affinity.Mask |= KAFFINITY(1) << (cpu % 64);
+    }
+    return SetThreadGroupAffinity(GetCurrentThread(), &affinity, nullptr) != 0;
+}
+
+bool pin_current_thread_to_helper_cpus() {
+    const std::vector<int> cpus = helper_thread_cpus();
+    return !cpus.empty() && pin_current_thread_to_cpus(cpus);
+}
+
 bool lower_thread_priority() {
     return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) != 0;
 }
@@ -363,7 +386,10 @@ bool read_cpu_list(const char* path, std::vector<char>& mark) {
 }
 }  // namespace
 
-CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
+namespace {
+// The topology of an explicit allowed set (the process's initial mask for helper_thread_cpus(), not whatever the
+// calling thread happens to be pinned to now).
+CpuTopology detect_cpu_topology_for(const std::vector<int>& allowed, bool skip_first, CpuAffinity affinity) {
     CpuTopology topo;
     // The logical CPUs this process may run on, ONE PER PHYSICAL CORE: SMT siblings share a core's load/store
     // bandwidth, so a worker on each would put two workers on one core. sysfs names each core's sibling CPUs, and
@@ -389,12 +415,6 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
         }
         return v;
     };
-
-    std::vector<int> allowed;
-    std::vector<unsigned long> allowed_mask;
-    if (detail::get_thread_affinity(allowed_mask, &allowed) != 0) {
-        for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) allowed.push_back((int) i);
-    }
 
     struct CoreLinux {
         int cpu = -1;
@@ -505,6 +525,92 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     }
     return topo;
 }
+}  // namespace
+
+CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
+    std::vector<int> allowed;
+    std::vector<unsigned long> allowed_mask;
+    if (detail::get_thread_affinity(allowed_mask, &allowed) != 0) {
+        for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) allowed.push_back((int) i);
+    }
+    return detect_cpu_topology_for(allowed, skip_first, affinity);
+}
+
+namespace {
+struct InitialAffinityState {
+    std::mutex mu;
+    bool captured = false;
+    std::vector<int> cpus;
+    std::vector<int> helpers;
+    bool helpers_ready = false;
+};
+
+InitialAffinityState& initial_affinity() {
+    static InitialAffinityState* const state = new InitialAffinityState();
+    return *state;
+}
+
+void capture_initial_affinity_locked(InitialAffinityState& state) {
+    if (state.captured) return;
+    std::vector<unsigned long> mask;
+    std::vector<int> cpus;
+    if (detail::get_thread_affinity(mask, &cpus) == 0) state.cpus = std::move(cpus);
+    if (state.cpus.empty()) {
+        for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) state.cpus.push_back((int) i);
+    }
+    std::sort(state.cpus.begin(), state.cpus.end());
+    state.captured = true;
+    state.helpers_ready = false;
+}
+}  // namespace
+
+void capture_initial_affinity() {
+    InitialAffinityState& state = initial_affinity();
+    std::lock_guard<std::mutex> lk(state.mu);
+    capture_initial_affinity_locked(state);
+}
+
+std::vector<int> helper_thread_cpus() {
+    InitialAffinityState& state = initial_affinity();
+    std::lock_guard<std::mutex> lk(state.mu);
+    capture_initial_affinity_locked(state);
+    if (state.helpers_ready) return state.helpers;
+    std::vector<int> helpers;
+    const CpuTopology topo = detect_cpu_topology_for(state.cpus, /*skip_first=*/true, CpuAffinity::All);
+    int max_cpu = 0;
+    for (int c : state.cpus) max_cpu = (std::max)(max_cpu, c);
+    std::vector<char> allowed((size_t) max_cpu + 1, 0);
+    for (int c : state.cpus)
+        if (c >= 0) allowed[(size_t) c] = 1;
+    // SMT siblings of every physical core the process may use, intersected with the initial allowed set.
+    if (sysconf(_SC_NPROCESSORS_ONLN) >= 16) {
+        std::vector<int> owners = topo.worker_cores;
+        if (topo.host_core >= 0) owners.push_back(topo.host_core);
+        std::sort(owners.begin(), owners.end());
+        for (int pc : owners) {
+            char path[128];
+            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", pc);
+            std::vector<char> sibs;
+            if (!read_cpu_list(path, sibs)) continue;
+            for (size_t i = 0; i < sibs.size(); ++i) {
+                if (!sibs[i]) continue;
+                const int sib = (int) i;
+                if (sib == pc) continue;
+                if (sib >= (int) allowed.size() || !allowed[(size_t) sib]) continue;
+                if (std::find(helpers.begin(), helpers.end(), sib) == helpers.end()) helpers.push_back(sib);
+            }
+        }
+        std::sort(helpers.begin(), helpers.end());
+    }
+    if (helpers.empty()) {
+        // Fewer than 16 logical CPUs (or no SMT siblings): the initial allowed set minus the host core.
+        for (int c : state.cpus)
+            if (c != topo.host_core && c >= 0) helpers.push_back(c);
+    }
+    state.helpers = std::move(helpers);
+    state.helpers_ready = true;
+    return state.helpers;
+}
 
 CpuInfo cpu_info() {
     CpuInfo info;
@@ -575,6 +681,22 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     CPU_ZERO(&set);
     for (int c : cpus) CPU_SET(c, &set);
     return pthread_setaffinity_np(th.native_handle(), sizeof set, &set) == 0;
+}
+
+bool pin_current_thread_to_cpus(const std::vector<int>& cpus) {
+    if (cpus.empty()) return false;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : cpus) {
+        if (c < 0 || c >= CPU_SETSIZE) return false;
+        CPU_SET(c, &set);
+    }
+    return sched_setaffinity(0, sizeof set, &set) == 0;
+}
+
+bool pin_current_thread_to_helper_cpus() {
+    const std::vector<int> cpus = helper_thread_cpus();
+    return !cpus.empty() && pin_current_thread_to_cpus(cpus);
 }
 
 bool lower_thread_priority() {

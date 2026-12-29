@@ -16,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <exception>
 
 namespace basalt::models::mistral5 {
@@ -143,6 +144,7 @@ struct ImageEncoder::Impl {
     uint64_t g_patch = 0, g_ln_pre = 0, g_pre_proj = 0, g_merger = 0, g_ad_in = 0, g_ad_out = 0, g_bytes = 0;
     uint8_t* host = nullptr;   // page-locked: globals plus either all layers (pinned_all) or 2 streaming staging buffers
     uint64_t host_bytes = 0;
+    std::mutex mu;             // one encode at a time (the region borrow and CUDA current device are process-wide)
     bool pinned_all = false;
     int fd = -1;
     std::vector<std::array<uint64_t, 6>> layer_off;   // pack file offsets of each layer's 6 slices (when !pinned_all)
@@ -377,6 +379,7 @@ bool ImageEncoder::encode(const Picture& pic, const float* brk, const float* end
         err = "no image encoder";
         return false;
     }
+    const std::lock_guard<std::mutex> vis_lock(impl_->mu);
     const ImagePlan p = pic.plan;
     std::vector<float> planar;
     preprocess(pic.img, p, planar);

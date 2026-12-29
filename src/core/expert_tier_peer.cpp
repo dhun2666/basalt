@@ -92,8 +92,9 @@ uint64_t ExpertTier::peer_room(size_t card) const { return peers_[card - 1]->roo
 model::PeerSpec ExpertTier::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Blocks;
-    for (int l = 0; l < n_layers_; ++l) s.unit.push_back((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
-    s.block_most = n_expert_;
+    const int peer_n = s_.peer_layers > 0 ? std::min(s_.peer_layers, n_layers_) : n_layers_;
+    for (int l = 0; l < peer_n; ++l) s.unit.push_back((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
+    s.block_most = s_.peer_block_limit > 0 ? std::min(n_expert_, s_.peer_block_limit) : n_expert_;
     uint64_t prefill_keep = 0;
     if (s_.peer_prefill_reserve_bytes > 0 && !peers_.empty()) {
         uint64_t min_room = peers_[0]->room();
@@ -172,6 +173,7 @@ void ExpertTier::peer_bandwidths(int layer, double& main_gbps, double& peer_gbps
 }
 
 int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks) const {
+    if (!peer_for(layer)) return -1;
     const size_t base = (size_t) layer * n_expert_;
     int32_t slot = -1;
     best_stamp = ~0ull;

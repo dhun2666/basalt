@@ -4,6 +4,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -901,7 +902,11 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         std::atomic<size_t> next{0};
         const int n = (int) std::min<size_t>((size_t) n_workers, tasks.size());
         std::vector<std::thread> pool;
-        for (int i = 1; i < n; ++i) pool.emplace_back(work, i, std::cref(tasks), std::ref(next));
+        for (int i = 1; i < n; ++i)
+            pool.emplace_back([&work, i, &tasks, &next] {
+                (void) basalt::platform::pin_current_thread_to_helper_cpus();
+                work(i, tasks, next);
+            });
         work(0, tasks, next);
         for (auto& t : pool) t.join();
     }

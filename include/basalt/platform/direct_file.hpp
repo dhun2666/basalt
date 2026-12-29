@@ -64,6 +64,14 @@ public:
     uint64_t size() const;
     static constexpr uint32_t alignment() { return 4096; }
 
+    /// Registers an aligned buffer for fixed-buffer I/O (`IORING_OP_READ_FIXED` on Linux io_uring). The range is
+    /// split into <= 1 GiB iovecs (the kernel caps each registered buffer) and reads wholly inside one slice use
+    /// the fixed path; cross-slice or unregistered buffers fall back to `IORING_OP_READ`. Returns false when the
+    /// ring is inactive, the range is unaligned, or registration fails (e.g. RLIMIT_MEMLOCK/ENOMEM) - callers
+    /// may ignore the result and keep using ordinary reads. Call before submitting reads; replaces a previous
+    /// registration. A no-op returning false on other platforms.
+    bool register_buffer(const void* base, size_t bytes);
+
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
     /// always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);

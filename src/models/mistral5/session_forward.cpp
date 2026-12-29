@@ -14,6 +14,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/sampler_compact.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/flash_policy.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
 
@@ -494,15 +495,14 @@ void Session::experts_beside(Work& w, int rows) {
     cudaEventRecord(fork_ev_, stream_);
     cudaStreamWaitEvent(side_, fork_ev_, 0);
     join_pending_ = true;
-    prompt_->experts(scan_fork_, nullptr, w.ids, rows, w.ex_rows, side_, true);
+    prompt_->experts(scan_fork_, nullptr, w.ids, w.rw, rows, w.ex_rows, side_, true);
     cudaEventRecord(join_ev_, side_);
     scan_fork_ = -1;
 }
 
 void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside) {
-    const int E = g_.n_embd, k = g_.n_used;
-    bk::RouterArgs ra;
-    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    const int E = g_.n_embd;
+    const auto ra = g_.router_args();
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         const auto* x_hi = reinterpret_cast<const uint16_t*>(x);
         prompt_->route(x_hi, x_hi + (size_t) rows * E, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw,
@@ -512,7 +512,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
             prompt_->quantize_latent(w.lat, rows, stream_);
             scan_fork_ = mw.layer;
         } else {
-            prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+            prompt_->experts(mw.layer, w.lat, w.ids, w.rw, rows, w.ex_rows, stream_);
         }
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -532,7 +532,8 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
             bk::pdl_state().plain = 1;
     } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    if (w.prompt_rows(rows)) prompt_->combine(mw.layer, w.ex_rows, w.rw, rows, mw.lat_norm, w.latn, stream_);
+    else latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
     adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
     adapt(w, {{At::LatUpAfter, out}}, E, out, rows, w.ad_zr);
@@ -544,12 +545,11 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
 // (its doorbell visit costs no CPU pool).
 const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    bk::RouterArgs ra;
-    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    const auto ra = g_.router_args();
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
-    if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
+    if (!g_.router_bias_logit && !w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
         if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
             !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
@@ -686,7 +686,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         // After sparse attention the card's experts can finish before the shared MLP. Collect
         // and project the routed rows on their own stream while the mixer writes its update.
-        const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa;
+        const bool sparse_moe = b.moe.layer >= 0 && b.b.kind == Kind::Sdsa;
+        const bool direct = fork && sparse_moe && m_.experts()->direct_layer(b.moe.layer);
+        const bool overlap = overlap_finish(fork, sparse_moe, fork && sparse_moe && m_.experts()->peer(), direct);
         const auto finish = [&] {
             Mx8 warm;
             if (bi + 1 < blocks.size()) {
@@ -694,7 +696,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 warm = next.b.kind == Kind::Gdp ? next.gdp.in : next.b.kind == Kind::Mlp ? next.up : next.sdsa.qkv;
                 if (overlap) warm.rows /= 4;   // leave bandwidth for the shared MLP
             }
-            moe_finish(w, b.moe, rows, true, w.routed, &warm);
+            // The direct return wait overlaps attention; do not compete with it for L2 bandwidth.
+            moe_finish(w, b.moe, rows, true, w.routed, direct ? nullptr : &warm);
         };
         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
         if (!fork && b.b.kind == Kind::Gdp) {

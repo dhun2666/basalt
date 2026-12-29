@@ -35,6 +35,8 @@ struct ExpertTierSpec {
     std::string area;   ///< log area, "basalt <model>"
     std::string name;   ///< the model's name in refusals
     int n_layers = 0, n_expert = 0, top_k = 0;
+    int peer_block_limit = 0;   ///< Optional ceiling per peer layer for uniform blocks; 0 is automatic.
+    int peer_layers = 0;        ///< Only this prefix receives peer homes; 0 means all layers.
     /// The main card quantizes an expert's input with kernels::native_quantize_q8_1: a second card quantizes the same way, so an
     /// expert gives the same rows on either card.
     bool lead_quantizer = false;

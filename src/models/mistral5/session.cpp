@@ -631,8 +631,8 @@ bool Session::settle(int64_t pos, std::string& err) {
     return true;
 }
 
-std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err) {
-    auto s = std::make_unique<Session>(model);
+std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err, int slot) {
+    auto s = std::make_unique<Session>(model, slot);
     if (!s->init(err)) return nullptr;
     return s;
 }

@@ -1,6 +1,8 @@
 // tests/kernels/moe_mxfp8_test.cpp - prefill::mxfp8 parity against double-precision CPU reference on real Inkling 2
 // Mini expert shapes (E=2304, F=1152), the MXFP4-weight product (W4A8) against the same reference over its E2M1 codes,
-// and --bench TOP/s (the MXFP4 product at Mistral 5 Nano's expert shapes too). Exit 77 without a GPU.
+// --flash-mxfp4 (Mistral-5-Flash 422B's production W4A8 experts: up [7168x1536] gathered with the cap-16 squared-ReLU
+// epilogue into MXFP8 planes, then down [1536x7168] non-gathered), and --bench TOP/s (the MXFP4 product at Mistral 5
+// Nano's expert shapes too). Exit 77 without a GPU.
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "../../src/kernels/cpu/sectors/planes.hpp"
 #define GGML_COMMON_DECL_CPP
@@ -78,6 +80,20 @@ void fill_mxfp4(uint8_t* dst, int64_t rows, int64_t cols, uint64_t seed) {
     }
 }
 
+// One W4A8 row: E4M3 activation codes/scales against a row of block_mxfp4 (E2M1 codes) in double precision.
+double mxfp4_dot_act(const uint8_t* codes, const uint8_t* scales, const block_mxfp4* wrow, int cols) {
+    double sum = 0.0;
+    for (int b = 0; b < cols / 32; ++b) {
+        double part = 0.0;
+        for (int k = 0; k < 32; ++k) {
+            const unsigned c = k < 16 ? wrow[b].qs[k] & 15 : wrow[b].qs[k - 16] >> 4;
+            part += e4m3_d(codes[b * 32 + k]) * e2m1_d(c);
+        }
+        sum += part * ue8m0_d(scales[b]) * ue8m0_d(wrow[b].e);
+    }
+    return sum;
+}
+
 // The MXFP4-weight product: experts of [256 x C] with 0, 56, 67, 96, 97, 191 and 271 rows (0-row, 56-row
 // warp_m=1 LiveMT=1 path, 96/97 block boundary, 191 just short of two full blocks and a tail past two blocks) gathered
 // from 91 tokens and scattered, against double precision over the stored activation codes and E2M1 codes; and a row
@@ -130,15 +146,8 @@ int mxfp4_section(int C) {
         for (int i = hb[j]; i < hb[j + 1]; ++i)
             for (int r = 0; r < R; ++r) {
                 const auto* wb = reinterpret_cast<const block_mxfp4*>(hw.data() + j * stride) + (size_t) r * (C / 32);
-                double sum = 0.0;
-                for (int b = 0; b < C / 32; ++b) {
-                    double part = 0.0;
-                    for (int k = 0; k < 32; ++k) {
-                        const unsigned c = k < 16 ? wb[b].qs[k] & 15 : wb[b].qs[k - 16] >> 4;
-                        part += e4m3_d(ha[(size_t) hids[i] * C + b * 32 + k]) * e2m1_d(c);
-                    }
-                    sum += part * ue8m0_d(ha[soff + (size_t) hids[i] * (C / 32) + b]) * ue8m0_d(wb[b].e);
-                }
+                const double sum = mxfp4_dot_act(ha.data() + (size_t) hids[i] * C,
+                                                 ha.data() + soff + (size_t) hids[i] * (C / 32), wb, C);
                 const double got = hout[(size_t) hdst[i] * R + r];
                 if (!std::isfinite(got)) worst = INFINITY;
                 worst = std::max(worst, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
@@ -238,15 +247,8 @@ int mxfp4_section(int C) {
         for (int i = hb[j]; i < hb[j + 1]; ++i)
             for (int r = 0; r < R; ++r) {
                 const auto* wb = reinterpret_cast<const block_mxfp4*>(hw.data() + j * stride) + (size_t) r * (C / 32);
-                double sum = 0.0;
-                for (int b = 0; b < C / 32; ++b) {
-                    double part = 0.0;
-                    for (int k = 0; k < 32; ++k) {
-                        const unsigned c = k < 16 ? wb[b].qs[k] & 15 : wb[b].qs[k - 16] >> 4;
-                        part += e4m3_d(han[(size_t) i * C + b * 32 + k]) * e2m1_d(c);
-                    }
-                    sum += part * ue8m0_d(han[nsoff + (size_t) i * (C / 32) + b]) * ue8m0_d(wb[b].e);
-                }
+                const double sum = mxfp4_dot_act(han.data() + (size_t) i * C,
+                                                 han.data() + nsoff + (size_t) i * (C / 32), wb, C);
                 const double got = houtn[(size_t) hdst[i] * R + r];
                 if (!std::isfinite(got)) worst_n = INFINITY;
                 worst_n = std::max(worst_n, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
@@ -463,6 +465,305 @@ int colmajor_section() {
     return bad == 0 && cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
+// Host-side check of one 32-value block of the Flash MXFP4 up epilogue's MXFP8 plane. A scale may differ by one step
+// (bounded by the block budget), but 0xff poison or a larger jump fails; adjacent scales still check all 32 codes
+// against the inverse of the actual got scale (scale 0 uses its 2^127 inverse). E4M3 NaN (0x7f/0xff) always fails,
+// even next to 0x7e/0xfe; signs must match except signed zero, and code differences are at most one E4M3 step.
+struct FlashEpilogueStats {
+    int64_t code_off = 0, code_far = 0, code_nan = 0, code_sign = 0;
+    int64_t scale_off = 0, scale_bad = 0;
+};
+
+float flash_epilogue_inv(uint8_t sb) {
+    const uint32_t ib = sb == 0 ? 0x7F000000u : (uint32_t) (254 - sb) << 23;
+    float inv;
+    std::memcpy(&inv, &ib, 4);
+    return inv;
+}
+
+void flash_check_e4m3_code(uint8_t got, uint8_t want, FlashEpilogueStats& st) {
+    if (got == 0x7f || got == 0xff || want == 0x7f || want == 0xff) {
+        ++st.code_nan;
+        ++st.code_far;
+        return;
+    }
+    const bool got_zero = (got & 0x7f) == 0, want_zero = (want & 0x7f) == 0;
+    if (!(got_zero && want_zero) && ((got ^ want) & 0x80) != 0) {
+        ++st.code_sign;
+        ++st.code_far;
+        return;
+    }
+    if (got == want || (got_zero && want_zero)) return;
+    if (std::abs((int) got - (int) want) == 1) ++st.code_off;
+    else ++st.code_far;
+}
+
+void flash_check_epilogue_block(const float* v, uint8_t sb, uint8_t got_sb, const uint8_t* got_codes,
+                                FlashEpilogueStats& st) {
+    const int sdiff = (int) got_sb - (int) sb;
+    if (got_sb == 255 || sdiff < -1 || sdiff > 1) {
+        ++st.scale_bad;
+        return;
+    }
+    if (got_sb != sb) ++st.scale_off;
+    const float inv = flash_epilogue_inv(got_sb);
+    for (int k = 0; k < 32; ++k) {
+        const uint8_t want = (uint8_t) __nv_cvt_float_to_fp8(v[k] * inv, __NV_SATFINITE, __NV_E4M3);
+        flash_check_e4m3_code(got_codes[k], want, st);
+    }
+}
+
+// Mistral-5-Flash 422B's production W4A8 expert products from prompt.cpp's expert_products: MXFP4 expert blobs
+// (up [7168 x 1536] then down [1536 x 7168] at down_off, 512 experts), gathered up writing squared-ReLU (cap=16)
+// MXFP8 H planes, then non-gathered down scattering FP32 rows. Routed rows are bounded to 6 pairs over 3 active
+// experts so the double-precision CPU reference stays small; the 512-entry production pointer tables and full
+// geometries are used, with the gathered up rows, epilogue planes and row-major/column-major down rows checked
+// against that reference.
+int flash_mxfp4_section() {
+    constexpr int64_t LT = 1536, F = 7168;
+    constexpr int NE = 512, tokens = 5;
+    constexpr float cap = 16.0f;
+    struct Active { int expert, count; };
+    const Active active[] = {{3, 1}, {96, 2}, {511, 3}};
+    constexpr int nactive = (int) (sizeof(active) / sizeof(active[0]));
+    std::vector<int32_t> counts((size_t) NE, 0);
+    for (const Active& a : active) counts[(size_t) a.expert] = a.count;
+    std::vector<int32_t> hb((size_t) NE + 1, 0);
+    for (int e = 0; e < NE; ++e) hb[(size_t) e + 1] = hb[(size_t) e] + counts[(size_t) e];
+    const int pairs = hb[NE];
+    std::vector<int32_t> pair_expert((size_t) pairs);
+    for (int e = 0; e < NE; ++e)
+        for (int i = hb[e]; i < hb[e + 1]; ++i) pair_expert[(size_t) i] = e;
+    std::vector<int> slot((size_t) NE, -1);
+    for (int a = 0; a < nactive; ++a) slot[(size_t) active[a].expert] = a;
+
+    const size_t up_bytes = (size_t) F * (LT / 32) * sizeof(block_mxfp4);
+    const size_t dn_bytes = (size_t) LT * (F / 32) * sizeof(block_mxfp4);
+    const size_t blob_bytes = up_bytes + dn_bytes;
+    std::vector<std::vector<uint8_t>> hblobs((size_t) nactive), hblobs_cm((size_t) nactive);
+    for (int a = 0; a < nactive; ++a) {
+        hblobs[(size_t) a].assign(blob_bytes, 0);
+        fill_mxfp4(hblobs[(size_t) a].data(), F, LT, 900 + (uint64_t) active[a].expert);
+        fill_mxfp4(hblobs[(size_t) a].data() + up_bytes, LT, F, 1900 + (uint64_t) active[a].expert);
+        hblobs_cm[(size_t) a] = hblobs[(size_t) a];
+        const std::vector<uint8_t> cm = to_colmajor(hblobs[(size_t) a].data() + up_bytes, LT, F);
+        std::memcpy(hblobs_cm[(size_t) a].data() + up_bytes, cm.data(), cm.size());
+    }
+
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> nd(0.0f, 4.0f);   // moderate spread, but enough that the cap=16 soft clamp bites
+    std::vector<float> hx((size_t) tokens * LT);
+    for (float& v : hx) v = nd(rng);
+    std::vector<int32_t> hids((size_t) pairs), hdst((size_t) pairs);
+    for (int i = 0; i < pairs; ++i) {
+        hids[(size_t) i] = (i * 2 + 1) % tokens;   // non-identity, repeated token rows through gather
+        hdst[(size_t) i] = pairs - 1 - i;
+    }
+
+    std::vector<uint8_t*> d_blobs((size_t) nactive), d_blobs_cm((size_t) nactive);
+    for (int a = 0; a < nactive; ++a) {
+        ck(cudaMalloc(&d_blobs[(size_t) a], blob_bytes), "malloc flash blob");
+        ck(cudaMemcpy(d_blobs[(size_t) a], hblobs[(size_t) a].data(), blob_bytes, cudaMemcpyHostToDevice), "copy flash blob");
+        ck(cudaMalloc(&d_blobs_cm[(size_t) a], blob_bytes), "malloc flash cm blob");
+        ck(cudaMemcpy(d_blobs_cm[(size_t) a], hblobs_cm[(size_t) a].data(), blob_bytes, cudaMemcpyHostToDevice),
+           "copy flash cm blob");
+    }
+    std::vector<unsigned long long> h_up((size_t) NE), h_dn((size_t) NE), h_dn_cm((size_t) NE);
+    for (int e = 0; e < NE; ++e) {
+        const int a = slot[(size_t) e] >= 0 ? slot[(size_t) e] : 0;
+        h_up[(size_t) e] = (unsigned long long) (uintptr_t) d_blobs[(size_t) a];
+        h_dn[(size_t) e] = h_up[(size_t) e] + up_bytes;
+        h_dn_cm[(size_t) e] = (unsigned long long) (uintptr_t) d_blobs_cm[(size_t) a] + up_bytes;
+    }
+    unsigned long long *d_up_tab, *d_dn_tab, *d_dn_cm_tab;
+    ck(cudaMalloc(&d_up_tab, (size_t) NE * sizeof(unsigned long long)), "malloc up tab");
+    ck(cudaMalloc(&d_dn_tab, (size_t) NE * sizeof(unsigned long long)), "malloc dn tab");
+    ck(cudaMalloc(&d_dn_cm_tab, (size_t) NE * sizeof(unsigned long long)), "malloc dn cm tab");
+    ck(cudaMemcpy(d_up_tab, h_up.data(), h_up.size() * 8, cudaMemcpyHostToDevice), "copy up tab");
+    ck(cudaMemcpy(d_dn_tab, h_dn.data(), h_dn.size() * 8, cudaMemcpyHostToDevice), "copy dn tab");
+    ck(cudaMemcpy(d_dn_cm_tab, h_dn_cm.data(), h_dn_cm.size() * 8, cudaMemcpyHostToDevice), "copy dn cm tab");
+
+    float *dx, *d_up_out, *d_dn_out;
+    void *da_lat, *d_h;
+    int32_t *db, *dids, *ddst, *dblk;
+    ck(cudaMalloc(&dx, hx.size() * 4), "malloc dx");
+    ck(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "copy dx");
+    ck(cudaMalloc(&da_lat, mx::act_bytes(tokens, LT)), "malloc da_lat");
+    ck(cudaMalloc(&d_up_out, (size_t) pairs * F * 4), "malloc up out");
+    ck(cudaMalloc(&d_h, mx::act_bytes(pairs, F)), "malloc h planes");
+    ck(cudaMalloc(&d_dn_out, (size_t) pairs * LT * 4), "malloc dn out");
+    ck(cudaMalloc(&db, ((size_t) NE + 1) * 4), "malloc bounds");
+    ck(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice), "copy bounds");
+    ck(cudaMalloc(&dids, (size_t) pairs * 4), "malloc ids");
+    ck(cudaMemcpy(dids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "copy ids");
+    ck(cudaMalloc(&ddst, (size_t) pairs * 4), "malloc dst");
+    ck(cudaMemcpy(ddst, hdst.data(), hdst.size() * 4, cudaMemcpyHostToDevice), "copy dst");
+    ck(cudaMalloc(&dblk, ((size_t) NE + 1) * 4), "malloc blk");
+
+    mx::quantize_tokens(dx, tokens, LT, LT, da_lat, nullptr);
+    mx::plan_blocks_w4(db, NE, dblk, nullptr);
+    std::vector<uint8_t> ha_lat(mx::act_bytes(tokens, LT));
+    ck(cudaMemcpy(ha_lat.data(), da_lat, ha_lat.size(), cudaMemcpyDeviceToHost), "copy ha_lat");
+    const size_t lat_soff = ((size_t) tokens * LT + 15) & ~(size_t) 15;
+
+    std::vector<double> up_ref((size_t) pairs * F);
+    for (int i = 0; i < pairs; ++i) {
+        const int e = pair_expert[(size_t) i];
+        const int tok = hids[(size_t) i];
+        const std::vector<uint8_t>& w = hblobs[(size_t) slot[(size_t) e]];
+        for (int r = 0; r < F; ++r)
+            up_ref[(size_t) i * F + r] =
+                mxfp4_dot_act(ha_lat.data() + (size_t) tok * LT, ha_lat.data() + lat_soff + (size_t) tok * (LT / 32),
+                              reinterpret_cast<const block_mxfp4*>(w.data() + (size_t) r * (LT / 32) *
+                                                                                   sizeof(block_mxfp4)), LT);
+    }
+
+    double up_peak = 1.0;
+    for (double v : up_ref) up_peak = std::max(up_peak, std::abs(v));
+    mx::Product up{};
+    up.blobs = d_up_tab;
+    up.w_rows = F;
+    up.w_cols = LT;
+    up.n = NE;
+    up.act = da_lat;
+    up.act_rows = tokens;
+    up.bounds = db;
+    up.blk_off = dblk;
+    up.blocks = mx::max_blocks_w4(pairs, NE);
+    up.ids = dids;
+    up.w_mxfp4 = true;
+    // The ordinary FP32 gathered up rows first, checked directly against the CPU reference.
+    mx::Product up_plain = up;
+    up_plain.dst = d_up_out;
+    up_plain.ld_dst = F;
+    ck(cudaMemset(d_up_out, 0xff, (size_t) pairs * F * 4), "memset up out");
+    mx::run(up_plain, nullptr);
+    ck(cudaDeviceSynchronize(), "flash up plain");
+    std::vector<float> up_out((size_t) pairs * F);
+    ck(cudaMemcpy(up_out.data(), d_up_out, up_out.size() * 4, cudaMemcpyDeviceToHost), "copy up out");
+    double worst_up = 0.0;
+    // The GPU accumulates in FP32: normalize by max(1, case peak) so near-zero sums are judged on the same scale
+    // as the rest of the CPU reference (2e-5 of the case's peak).
+    for (size_t q = 0; q < up_out.size(); ++q) {
+        const double got = (double) up_out[q], ref = up_ref[q];
+        if (!std::isfinite(got)) worst_up = INFINITY;
+        worst_up = std::max(worst_up, std::abs(got - ref) / up_peak);
+    }
+
+    // Production up: gathered W4A8 product with the squared-ReLU epilogue (cap=16) into MXFP8 H planes.
+    mx::Product up_ep = up;
+    up_ep.relu2_act = d_h;
+    up_ep.relu2_rows = pairs;
+    up_ep.relu2_cap = cap;
+    ck(cudaMemset(d_h, 0xff, mx::act_bytes(pairs, F)), "memset h planes");
+    mx::run(up_ep, nullptr);
+    ck(cudaDeviceSynchronize(), "flash up epilogue");
+    std::vector<uint8_t> hh(mx::act_bytes(pairs, F));
+    ck(cudaMemcpy(hh.data(), d_h, hh.size(), cudaMemcpyDeviceToHost), "copy h planes");
+    const size_t h_soff = ((size_t) pairs * F + 15) & ~(size_t) 15;
+    FlashEpilogueStats ep_stats;
+    int64_t clamped = 0;
+    for (int i = 0; i < pairs; ++i)
+        for (int b = 0; b < F / 32; ++b) {
+            float v[32], amax = 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                const float y = (float) up_ref[(size_t) i * F + b * 32 + k];   // CPU reference up row
+                if (y > cap) ++clamped;
+                const float c = std::fmax(cap * std::tanh(y / cap), 0.0f);
+                v[k] = c * c;
+                amax = std::fmax(amax, v[k]);
+            }
+            uint8_t sb = 0;
+            if (amax > 0.0f) {
+                uint32_t bits;
+                const float ratio = amax * (1.0f / 448.0f);
+                std::memcpy(&bits, &ratio, 4);
+                int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+                e = std::max(-127, std::min(127, e));
+                sb = (uint8_t) (e + 127);
+            }
+            flash_check_epilogue_block(v, sb, hh[h_soff + (size_t) i * (F / 32) + b],
+                                       hh.data() + (size_t) i * F + b * 32, ep_stats);
+        }
+    const int64_t n_codes = (int64_t) pairs * F;
+    // The epilogue reference uses the CPU double up rows; the GPU's FP32 accumulation can move values a few ULPs
+    // across an E4M3 rounding boundary, so allow a 0.1% one-code shift (no code further than a step, scales tight).
+    const bool relu2_ok = ep_stats.code_far == 0 && ep_stats.code_off * 1000 <= n_codes &&
+                          ep_stats.scale_bad == 0 &&
+                          ep_stats.scale_off * 1000 <= (int64_t) pairs * (F / 32) && clamped > 0;
+
+    std::vector<double> dn_ref((size_t) pairs * LT);
+    for (int i = 0; i < pairs; ++i) {
+        const int e = pair_expert[(size_t) i];
+        const std::vector<uint8_t>& w = hblobs[(size_t) slot[(size_t) e]];
+        const uint8_t* w_dn = w.data() + up_bytes;
+        const uint8_t* codes = hh.data() + (size_t) i * F;
+        const uint8_t* scales = hh.data() + h_soff + (size_t) i * (F / 32);
+        for (int r = 0; r < LT; ++r)
+            dn_ref[(size_t) i * LT + r] =
+                mxfp4_dot_act(codes, scales,
+                              reinterpret_cast<const block_mxfp4*>(w_dn + (size_t) r * (F / 32) *
+                                                                                sizeof(block_mxfp4)), F);
+    }
+
+    double dn_peak = 1.0;
+    for (double v : dn_ref) dn_peak = std::max(dn_peak, std::abs(v));
+    auto down_run = [&](const unsigned long long* tabs, bool colmajor) {
+        mx::Product dn = up_ep;
+        dn.relu2_act = nullptr;
+        dn.relu2_rows = 0;
+        dn.relu2_cap = 0.0f;
+        dn.blobs = tabs;
+        dn.w_rows = LT;
+        dn.w_cols = F;
+        dn.act = d_h;
+        dn.act_rows = pairs;
+        dn.ids = nullptr;
+        dn.dst_ids = ddst;
+        dn.dst = d_dn_out;
+        dn.ld_dst = LT;
+        dn.w_mxfp4 = true;
+        dn.colmajor_w4 = colmajor;
+        ck(cudaMemset(d_dn_out, 0xff, (size_t) pairs * LT * 4), "memset dn out");
+        mx::run(dn, nullptr);
+        ck(cudaDeviceSynchronize(), colmajor ? "flash down colmajor" : "flash down");
+        std::vector<float> out((size_t) pairs * LT);
+        ck(cudaMemcpy(out.data(), d_dn_out, out.size() * 4, cudaMemcpyDeviceToHost), "copy dn out");
+        double worst = 0.0;
+        for (int i = 0; i < pairs; ++i)
+            for (int r = 0; r < LT; ++r) {
+                const double got = (double) out[(size_t) hdst[(size_t) i] * LT + r];
+                const double ref = dn_ref[(size_t) i * LT + r];
+                if (!std::isfinite(got)) worst = INFINITY;
+                worst = std::max(worst, std::abs(got - ref) / dn_peak);
+            }
+        return worst;
+    };
+    const double worst_dn = down_run(d_dn_tab, false);
+    const double worst_dn_cm = down_run(d_dn_cm_tab, true);
+
+    std::printf("moe_mxfp8 Flash MXFP4 W4A8 experts: up [7168x1536] gathered, down [1536x7168] non-gathered, NE=512, "
+                "MXFP4 weights x MXFP8 activations, cap=16.0, %d tokens / %d routed pairs\n", tokens, pairs);
+    std::printf("moe_mxfp8 Flash MXFP4 W4A8 parity: gathered up max_rel=%.3e, relu2 cap=16 planes: %lld codes off, "
+                "%lld further (%lld NaN, %lld wrong-sign), %lld scales differ, %lld scales bad "
+                "(clamped %lld of %lld), down non-gathered max_rel=%.3e, down colmajor_w4 max_rel=%.3e\n",
+                worst_up, (long long) ep_stats.code_off, (long long) ep_stats.code_far,
+                (long long) ep_stats.code_nan, (long long) ep_stats.code_sign, (long long) ep_stats.scale_off,
+                (long long) ep_stats.scale_bad, (long long) clamped, (long long) n_codes, worst_dn, worst_dn_cm);
+
+    for (void* q : {(void*) d_up_tab, (void*) d_dn_tab, (void*) d_dn_cm_tab, (void*) dx, da_lat, (void*) d_up_out,
+                    d_h, (void*) d_dn_out, (void*) db, (void*) dids, (void*) ddst, (void*) dblk})
+        cudaFree(q);
+    for (int a = 0; a < nactive; ++a) {
+        cudaFree(d_blobs[(size_t) a]);
+        cudaFree(d_blobs_cm[(size_t) a]);
+    }
+    return worst_up < 2e-5 && relu2_ok && worst_dn < 2e-5 && worst_dn_cm < 2e-5 &&
+                   cudaGetLastError() == cudaSuccess
+               ? 0
+               : 1;
+}
+
 // The column-major against the row-major product at [768 x 4096] (the down product's shape), 28 experts of 320 rows:
 // us a call, the median of 9 rounds of 20 calls, alternating.
 void colmajor_bench() {
@@ -536,8 +837,24 @@ void mxfp4_bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    const bool flash = argc > 1 && std::strcmp(argv[1], "--flash-mxfp4") == 0;
+    if (flash)
+        std::printf("moe_mxfp8 --flash-mxfp4: Mistral-5-Flash 422B W4A8 experts, up [7168x1536] gathered + "
+                    "squared-ReLU cap=16.0 MXFP8 planes, down [1536x7168] non-gathered, MXFP4 weights, MXFP8 "
+                    "activations\n");
     int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
+        if (flash) std::printf("moe_mxfp8 --flash-mxfp4: no CUDA device (non-pass, exit 77)\n");
+        return 77;
+    }
+    if (flash) {
+        if (flash_mxfp4_section() != 0) {
+            std::printf("FAIL Flash MXFP4 W4A8 experts!\n");
+            return 1;
+        }
+        std::printf("moe_mxfp8_test --flash-mxfp4: PASS\n");
+        return 0;
+    }
 
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         const int E = 2304, F = 1152, n = 128, rows = 4096, k_used = 8, pairs = rows * k_used;

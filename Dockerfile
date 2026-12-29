@@ -37,11 +37,14 @@ FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
 # Models built into the image (cmake -DBASALT_MODELS): "all" skips deprecated models; a semicolon list of
 # architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
-ARG BASALT_MODELS=all
+ARG BASALT_MODELS=mistral5
+ARG GIT_COMMIT=unknown
+ARG GIT_SHORT=unknown
+ARG GIT_TREE=unknown
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates cmake git ninja-build python3 \
+        ca-certificates cmake g++-14 gcc-14 git ninja-build python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
@@ -52,13 +55,25 @@ COPY . /opt/basalt/
 # COPY preserves checkout modes. Keep the shipped sources readable by the runtime user even with umask 077.
 # The web-only docs are removed after the build, which stamps a checkout with missing tracked files as modified.
 RUN chmod -R a+rX,go-w serve tools data docs pyproject.toml uv.lock LICENSE THIRD_PARTY_LICENSES \
-    && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
+    && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 -DBASALT_MODELS="${BASALT_MODELS}" \
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
        cmake --build build -j"$(nproc)" \
     && rm -rf docs/img docs/community docs/assets
 
 # ----------------------------------------------------------------- final stage
 FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
+
+ARG BASALT_MODELS=mistral5
+ARG GIT_COMMIT=unknown
+ARG GIT_SHORT=unknown
+ARG GIT_TREE=unknown
+
+LABEL org.opencontainers.image.title="basalt-x870e mistral5-only" \
+      org.opencontainers.image.revision="${GIT_COMMIT}" \
+      basalt.git.commit="${GIT_COMMIT}" \
+      basalt.git.short="${GIT_SHORT}" \
+      basalt.git.tree="${GIT_TREE}" \
+      basalt.models="${BASALT_MODELS}"
 
 # The base already carries cuBLAS, the one CUDA library the engine loads (the
 # CUDA runtime is linked into it). python3 is what the venv's python points at;
@@ -102,6 +117,9 @@ RUN if getent passwd ubuntu >/dev/null; then userdel ubuntu && rm -rf /home/ubun
 ENV HOME=/data \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    CUDA_DEVICE_MAX_CONNECTIONS=32 \
+    CUDA_MODULE_LOADING=EAGER \
+    MALLOC_ARENA_MAX=4 \
     PATH=/opt/basalt/bin:$PATH
 
 USER 1000:1000

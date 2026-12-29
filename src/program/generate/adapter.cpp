@@ -428,7 +428,8 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.kv = o.kv;
     lreq.adapters = o.adapters;
     lreq.ple_io = o.ple_io;
-    lreq.ple_row_cache = o.engram_cache_rows;
+    lreq.ple_row_cache = o.ple_row_cache;
+    lreq.ple_inflight = o.ple_inflight;
     lreq.rope = o.rope;
     lreq.route = o.route;
     lreq.kv_resident = o.kv_resident;

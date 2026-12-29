@@ -209,12 +209,12 @@ public:
     /// `sleep_cv_`.
     /// NOT only between requests: with most experts in VRAM many layers have no CPU work, so the workers also sleep
     /// mid-request - which the claim protocol above must survive.
-    static constexpr std::chrono::milliseconds kSpinBeforeSleep{20};
+    static constexpr std::chrono::milliseconds kSpinBeforeSleep{150};
     /// A parked worker pauses, and yields its core once every this long until the next batch or the sleep: a thread
     /// the OS queued behind it (a worker taken off this core in the middle of its task when the threads outnumber the
     /// cores, or another program's) waits at most this long.  With nothing else runnable the yield returns at once.
     /// Between the yields the spin makes no system call: one per check would draw power the cores still working lack.
-    static constexpr std::chrono::microseconds kYieldEvery{50};
+    static constexpr std::chrono::microseconds kYieldEvery{500};
     /// A pool wait that sees no completion for this long is a bug; the engine stops with a message instead of
     /// spinning forever, and the server starts it again.
     static constexpr std::chrono::seconds kStall{60};
@@ -323,6 +323,7 @@ private:
     std::condition_variable sleep_cv_;
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
     std::vector<std::thread> threads_;
+    std::vector<std::vector<int>> worker_pin_;   ///< each worker's logical CPUs, applied at thread entry
     // idle work (mode 7): one job per worker index
     IdleFn idle_fn_ = nullptr;
     void* idle_ctx_ = nullptr;

@@ -3,8 +3,10 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -45,6 +47,7 @@ struct Geometry {
     // MoE
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_latent = 0, n_moe = 0;
     float routed_scale = 1.f, clamp = 16.f;
+    bool router_bias_logit = false;
     // MTP
     int mtp_layers = 0, mtp_depth = 0;
     // vision
@@ -54,6 +57,11 @@ struct Geometry {
     int img_token = 10, img_break = 12, img_end = 13;
     int adapter_rank = 0;   ///< the highest rank an adapter has at a place; 0: the start has none
 
+    // The bias space belongs to the checkpoint, not to the prompt length or the rank.
+    kernels::RouterArgs router_args() const {
+        return {n_expert, n_embd, n_used, routed_scale,
+                router_bias_logit ? kernels::RouterGate::SigmoidLogitBias : kernels::RouterGate::Sigmoid, 0.f, {}};
+    }
     int sdsa_layers() const {
         int n = 0;
         for (const Block& b : blocks) n += b.kind == Kind::Sdsa;
@@ -77,6 +85,9 @@ struct TensorRef {
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
+    bool fits(uint64_t bytes, int count) const {
+        return count > 0 && blob_bytes > 0 && offset <= bytes && blob_bytes <= (bytes - offset) / (uint64_t) count;
+    }
 };
 
 struct Pack {
@@ -93,7 +104,32 @@ struct Pack {
 };
 
 /// The blocks of a layer pattern (M, *, - and E letters); false with `err` on a letter or order this engine does not run.
-bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err);
+inline bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
+    blocks.clear();
+    n_moe = 0;
+    int mixers = 0;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        Block b;
+        b.layer = (int) i;
+        if (c == 'M' || c == '*') {
+            b.kind = c == 'M' ? Kind::Gdp : Kind::Sdsa;
+            b.mixer = mixers++;
+            if (i + 1 < pattern.size() && pattern[i + 1] == 'E') {
+                b.moe = n_moe++;
+                ++i;
+            }
+        } else if (c == '-') {
+            b.kind = Kind::Mlp;
+            b.mixer = std::max(0, mixers - 1);
+        } else {
+            err = std::string("layer pattern: sublayer ") + std::to_string(i) + " is '" + c + "' (M, *, - or E after a mixer)";
+            return false;
+        }
+        blocks.push_back(b);
+    }
+    return true;
+}
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Mistral 5 pack, is malformed or has a layout this engine
 /// does not run.

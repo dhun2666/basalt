@@ -2,6 +2,7 @@
 #include "cpu_pool.hpp"
 
 #include "basalt/platform/compiler.hpp"
+#include "basalt/platform/cpu.hpp"
 
 #include <algorithm>
 #include <array>
@@ -133,6 +134,7 @@ private:
     }
 
     void worker_loop(int id) {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
         WorkerSlot& slot = *slots_[static_cast<size_t>(id)];
         uint64_t seen = 0;
         for (;;) {

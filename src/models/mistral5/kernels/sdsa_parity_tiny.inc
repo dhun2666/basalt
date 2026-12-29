@@ -2,7 +2,7 @@
 
 // A dominant first key leaves every later tile with weights that are tiny but not zero, beside lanes whose value scale is
 // zero. Two heads have a nearly zero query: one whole tile is tiny, and one only its residual.
-void test_attend_tiny_weights(cudaStream_t st) {
+void test_attend_tiny_weights(cudaStream_t st, bool flash_fp8) {
     constexpr int kTop = 2048, kKeys = kTop + 1, kDim = kSdsaHeadDim, kMaxHeads = 16;
     std::vector<float> keys((size_t) kKeys * kDim, 0.f), values((size_t) kKeys * kDim, 0.f);
     std::fill_n(keys.data(), kDim, 5.f);
@@ -16,6 +16,7 @@ void test_attend_tiny_weights(cudaStream_t st) {
     int32_t* d_ids = dev(ids);
     float *d_k = dev(keys), *d_v = dev(values), *d_q = dev(query), *d_out = zeros<float>((size_t) kMaxHeads * kDim);
     for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8}) {
+        if (flash_fp8 && fmt == KvFmt::Int8) continue;
         SdsaCache cache{};
         cache.fmt = fmt;
         cache.kv = zeros<uint8_t>((size_t) kKeys * kv_row_bytes(fmt));

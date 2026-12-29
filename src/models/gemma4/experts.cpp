@@ -271,7 +271,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Geometry& g, bool staged, c
     // every expert a home on the card (no RAM home and no prompt staging, so nothing ever moves): no hand-off, no lookups
     p.off = staged || std::find(p.on_card.begin(), p.on_card.end(), (uint8_t) 0) != p.on_card.end();
     if (p.off) {
-        p.server = std::thread([&p] { p.serve(); });
+        p.server = std::thread([&p] {
+            (void) basalt::platform::pin_current_thread_to_helper_cpus();
+            p.serve();
+        });
         basalt::log::info("basalt gemma4", "experts: the card's from its tables, the others through the doorbell (%d pool workers)",
                           tier.pool()->workers());
     }

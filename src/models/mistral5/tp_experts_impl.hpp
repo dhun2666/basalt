@@ -5,6 +5,7 @@
 #include "models/mistral5/tp_experts.hpp"
 
 #include "models/mistral5/tp_experts_sparse.hpp"
+#include "models/mistral5/tp_routes.hpp"
 #include "models/mistral5/tp_worker.hpp"
 
 #include "basalt/core/expert_cache.hpp"
@@ -16,9 +17,11 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
@@ -73,11 +76,13 @@ struct TpExpertStore::Impl {
     int dev[2] = {0, 1};
     std::vector<int32_t> rank;          // [l * NE + r] -> the expert of hotness rank r (empty: natural order)
     std::vector<cpu::NativeFmt> fmt;    // [l]
-    // the RAM tier: every expert, one span a layer
+    // the RAM tier: every expert, one span a layer; or a read-only mapping of the experts section when cfg.file_backed
     std::vector<core::RamAllocation> ram;
     std::vector<core::RamPin> pins;
     std::vector<uint8_t> pinned;        // [l] the span is page-locked (async copies from it)
     uint64_t ram_total = 0;
+    bool file_backed = false;
+    platform::MappedFile host_map;
     // the cards' caches: main MoE layers in cache[r] (0..main_slots-1) and MTP layer in mtp_cache[r] (main_slots..total-1)
     core::ExpertCache cache[2], mtp_cache[2];
     int64_t total_slots[2] = {0, 0}, main_slots[2] = {0, 0}, mtp_slots[2] = {0, 0};
@@ -99,14 +104,18 @@ struct TpExpertStore::Impl {
     cudaEvent_t copy_done_ev[2] = {};   // recorded on copy_st[r] after promotion H2D copies
     cudaEvent_t win_ev = nullptr;       // end of the last window on dev0 (doorbell rings done before mutating on_gpu)
     bool win_armed = false;
-    // the windows' choices: device [NL][pairs] on dev0, two pinned host buffers (one being written, one to learn)
+    // The graphs share a rank-0 device workspace on one stream. Keep a separate host copy until each
+    // slot commits its own prefix; another slot may run between this window and its settle.
+    struct ChoiceLog {
+        TpRouteRows window;
+        int32_t* ids = nullptr;
+        cudaEvent_t ready = nullptr;
+        std::vector<uint8_t> on;
+    };
     int32_t* d_log = nullptr;
-    int32_t* h_log[2] = {};
-    int log_rows[2] = {0, 0}, log_last = -1;
-    bool log_closed[2] = {false, false};
-    uint64_t log_seq[2] = {0, 0}, log_next = 0;
-    std::vector<uint8_t> kept[2], log_on[2];   // log_on: the snapshot the logged window ran with (its hits and misses)
-    cudaEvent_t log_ev[2] = {};
+    std::vector<ChoiceLog> logs;
+    uint64_t log_next = 0;
+    bool can_promote = false;
     std::vector<cudaEvent_t> done_ev[2];
     cudaStream_t copy_st[2] = {};
     // the doorbell (rank 0): mapped bell, inputs [rows_cap][width], choices [pairs], the host's rows [pairs][width]
@@ -143,7 +152,11 @@ struct TpExpertStore::Impl {
             const core::OnDevice on(dev[r]);
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]), cudaStreamDestroy(copy_st[r]);
             for (cudaEvent_t e : done_ev[r]) if (e) cudaEventDestroy(e);
-            for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], log_ev[r], r == 0 ? win_ev : nullptr}) if (e) cudaEventDestroy(e);
+            if (r == 0) for (auto& log : logs) {
+                if (log.ready) cudaEventDestroy(log.ready);
+                if (log.ids) cudaFreeHost(log.ids);
+            }
+            for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], r == 0 ? win_ev : nullptr}) if (e) cudaEventDestroy(e);
             for (void* d : {(void*) d_tab[r], (void*) d_mask[r],
                             r == 0 ? (void*) d_ring : nullptr, r == 0 ? (void*) d_log : nullptr,
                             r == 0 ? (void*) seq : nullptr})
@@ -152,7 +165,7 @@ struct TpExpertStore::Impl {
             mtp_cache[r].close();
         }
         for (void* h : {(void*) h_tab[0], (void*) h_tab[1], (void*) h_ring, (void*) h_mask[0], (void*) h_mask[1],
-                        (void*) h_log[0], (void*) h_log[1], (void*) bell, (void*) x_m, (void*) ids_m, (void*) out_m})
+                        (void*) bell, (void*) x_m, (void*) ids_m, (void*) out_m})
             if (h) cudaFreeHost(h);
         if (acts) platform::free_aligned(acts);
         if (pins.size() == ram.size())
@@ -162,7 +175,10 @@ struct TpExpertStore::Impl {
     size_t tab_n() const { return (size_t) NL * NE; }
     int ranked(int l, int r) const { return rank.empty() ? r : rank[(size_t) l * NE + r]; }
     uint64_t blob_bytes(int l) const { return cfg.layers[(size_t) l].blob_bytes; }
-    const uint8_t* host_blob(int l, int e) const { return ram[(size_t) l].data() + (size_t) e * blob_bytes(l); }
+    const uint8_t* host_blob(int l, int e) const {
+        if (file_backed) return host_map.data() + cfg.layers[(size_t) l].offset + (size_t) e * blob_bytes(l);
+        return ram[(size_t) l].data() + (size_t) e * blob_bytes(l);
+    }
     bool is_mtp_slot(int r, int32_t s) const { return mtp && s >= main_slots[r]; }
     bool live(int r, int32_t s) const {
         if (s < 0) return false;
@@ -355,65 +371,48 @@ struct TpExpertStore::Impl {
 
     // One closed window's kept rows through the counts: deduplicated per layer (matching ExpertTier::lookup/promote so
     // an expert seen on 2 rows of the same window does not immediately thrash a profile-seeded resident).
-    void learn_one(int b) {
-        const int rows = log_rows[b];
-        int kept_n = 0;
-        for (int r = 0; r < rows; ++r) kept_n += kept[b][(size_t) r] != 0;
-        if (kept_n == 0) return;
+    void learn_one(const ChoiceLog& log) {
+        const int kept_n = log.window.kept;
         if (core::policy::crosses(token, (uint64_t) kept_n, (uint64_t) kVictimHalfLife))
             for (uint16_t& u : looks) u >>= 1;
         token += (uint64_t) kept_n;
         const uint64_t pass0 = tick + 1;
         int claims = 0;
-        const int cap = std::min(kClaimsPerRow * std::max(kept_n, 1), kPromoteCap);
+        const int cap = std::min(kClaimsPerRow * kept_n, kPromoteCap);
         const int per_card = std::max(1, (cap + 1) / 2);
-        std::vector<int> uniq, cand;
+        std::vector<int> cand;
+        TpRouteCounts counts;
+        const int stride = tp_route_stride(log.window.rows, k);
         for (int l = 0; l < NM; ++l) {
-            const int32_t* ids = h_log[b] + (size_t) l * pairs;
-            uniq.clear();
+            const size_t base = (size_t) l * NE;
+            const bool admit = can_promote && pinned[(size_t) l];
             cand.clear();
-            for (int r = 0; r < rows; ++r) {
-                if (!kept[b][(size_t) r]) continue;
-                ++tick;
-                for (int j = 0; j < k; ++j) {
-                    const int e = ids[r * k + j];
-                    if (e < 0 || e >= NE) continue;
-                    const size_t idx = (size_t) l * NE + e;
-                    stamp[idx] = tick;
-                    lookups.fetch_add(1, std::memory_order_relaxed);
-                    (log_on[b][idx] ? hits : offloaded).fetch_add(1, std::memory_order_relaxed);
-                    if (std::find(uniq.begin(), uniq.end(), e) == uniq.end()) uniq.push_back(e);
-                }
-            }
-            for (const int e : uniq) {
-                const size_t idx = (size_t) l * NE + e;
+            tp_visit_routes(log.window, log.ids + (size_t) l * stride, log.on.data() + base, NE, k,
+                            stamp.data() + base, tick, counts, [&](int e) {
+                const size_t idx = base + e;
                 core::policy::count_look(looks[idx]);
-                if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] &&
-                    core::policy::count_use(uses[idx], kAdmitUses))
-                    cand.push_back(e);
-            }
+                if (admit && owner[idx] == kCpu && core::policy::count_use(uses[idx], kAdmitUses)) cand.push_back(e);
+            });
             for (const int e : cand)
-                if (claims < cap && owner[(size_t) l * NE + e] == kCpu && promote(l, e, pass0, per_card)) ++claims;
+                if (claims < cap && owner[base + e] == kCpu && promote(l, e, pass0, per_card)) ++claims;
         }
+        lookups.fetch_add(counts.lookups, std::memory_order_relaxed);
+        hits.fetch_add(counts.hits, std::memory_order_relaxed);
+        offloaded.fetch_add(counts.lookups - counts.hits, std::memory_order_relaxed);
     }
 
-    // The closed windows' logs, oldest first.
+    // Only settled slots are ready. A pending window must survive other slots' decode and prefill.
     void learn() {
         for (;;) {
-            int b = -1;
-            for (int i = 0; i < 2; ++i)
-                if (log_closed[i] && log_rows[i] > 0 && (b < 0 || log_seq[i] < log_seq[b])) b = i;
-            if (b < 0) return;
-            if (const cudaError_t ce = cudaEventSynchronize(log_ev[b]); ce != cudaSuccess)
+            ChoiceLog* oldest = nullptr;
+            for (auto& log : logs)
+                if (log.window.kept > 0 && (!oldest || log.window.seq < oldest->window.seq)) oldest = &log;
+            if (!oldest) return;
+            if (const cudaError_t ce = cudaEventSynchronize(oldest->ready); ce != cudaSuccess)
                 return fail(std::string("choice log: ") + cudaGetErrorString(ce));
-            learn_one(b);
-            log_rows[b] = 0;
-            log_closed[b] = false;
+            learn_one(*oldest);
+            oldest->window = {};
         }
-    }
-
-    void close_logs() {
-        for (int b = 0; b < 2; ++b) log_closed[b] = log_rows[b] > 0;
     }
 
     // ---- the doorbell: rank 0's CPU pool computes the pairs whose expert is in RAM -------------------------------------
@@ -686,8 +685,8 @@ struct TpExpertStore::Impl {
         struct Host { void** p; size_t bytes; unsigned flags; void** dev; };
         const Host hosts[] = {{(void**) &h_tab[0], tb, portable, nullptr},      {(void**) &h_tab[1], tb, portable, nullptr},
                               {(void**) &h_ring, tb, portable, nullptr},        {(void**) &h_mask[0], tab_n(), portable, nullptr},
-                              {(void**) &h_mask[1], tab_n(), portable, nullptr}, {(void**) &h_log[0], lb, portable, nullptr},
-                              {(void**) &h_log[1], lb, portable, nullptr},      {(void**) &bell, sizeof(MoeBell), mapped, (void**) &bell_dev},
+                              {(void**) &h_mask[1], tab_n(), portable, nullptr},
+                              {(void**) &bell, sizeof(MoeBell), mapped, (void**) &bell_dev},
                               {(void**) &x_m, xb, mapped, (void**) &x_dev},     {(void**) &ids_m, (size_t) pairs * 4, mapped, (void**) &ids_dev},
                               {(void**) &out_m, ob, mapped, (void**) &out_dev}};
         bool ok[2] = {true, true};
@@ -700,8 +699,12 @@ struct TpExpertStore::Impl {
                     cuda_ok(cudaMalloc(&d_log, lb), "choice log", e[0]) && cuda_ok(cudaMemset(d_log, 0xff, lb), "choice log", e[0]) &&
                     cuda_ok(cudaMalloc(&seq, sizeof(uint32_t)), "bell sequence", e[0]) &&
                     cuda_ok(cudaMemset(seq, 0, sizeof(uint32_t)), "bell sequence", e[0]);
-            for (cudaEvent_t* ev : {&log_ev[0], &log_ev[1], &win_ev})
-                ok[0] = ok[0] && cuda_ok(cudaEventCreateWithFlags(ev, cudaEventDisableTiming), "event", e[0]);
+            ok[0] = ok[0] && cuda_ok(cudaEventCreateWithFlags(&win_ev, cudaEventDisableTiming), "window event", e[0]);
+            for (auto& log : logs) {
+                log.on.resize(tab_n());
+                ok[0] = ok[0] && cuda_ok(cudaHostAlloc((void**) &log.ids, lb, portable), "choice log staging", e[0]) &&
+                        cuda_ok(cudaEventCreateWithFlags(&log.ready, cudaEventDisableTiming), "choice log event", e[0]);
+            }
         });
         for (int r = 0; r < 2; ++r)
             on_rank(r, worker, [&] {
@@ -710,7 +713,7 @@ struct TpExpertStore::Impl {
                         cuda_ok(cudaStreamCreateWithFlags(&copy_st[r], cudaStreamNonBlocking), "copy stream", e[r]) &&
                         cuda_ok(cudaEventCreateWithFlags(&up_ev[r], cudaEventDisableTiming), "event", e[r]) &&
                         cuda_ok(cudaEventCreateWithFlags(&copy_done_ev[r], cudaEventDisableTiming), "copy event", e[r]);
-                done_ev[r].assign((size_t) ((NM + 3) / 4), nullptr);   // 4-layer groups on the rank's own card
+                if (can_promote) done_ev[r].assign((size_t) ((NM + 3) / 4), nullptr);   // 4-layer groups on the rank's own card
                 for (cudaEvent_t& ev : done_ev[r])
                     ok[r] = ok[r] && cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "layer event", e[r]);
             });

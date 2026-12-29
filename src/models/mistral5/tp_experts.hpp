@@ -51,6 +51,7 @@ public:
         int n_ff_exp = 2048;
         float clamp = 0.0f;
         int window_rows = kRows;
+        int sessions = 1;
         uint64_t slot_bytes = 0; ///< 256B-aligned blob size
         int fd = -1;
         std::string path;
@@ -71,6 +72,9 @@ public:
         bool diag_tier_frozen = false;
         uint64_t need_r0 = 0;    ///< non-expert fixed bytes needed on dev0 beside weights
         uint64_t need_r1 = 0;    ///< non-expert fixed bytes needed on dev1 beside weights
+        /// Read host experts from a read-only mapping of the experts section instead of copying every blob into
+        /// pinned RAM.  Needed for the 206.4 GiB Mistral 5 Flash expert tier on the 96 GB X870E pair.
+        bool file_backed = false;
     };
 
     TpExpertStore();
@@ -100,12 +104,9 @@ public:
     ///    via worker) if placement moved, and wakes the CPU doorbell thread.
     bool begin_window(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err);
 
-    /// 2. Recorded inside Rank 0 window/graph BEFORE fork_ev on main stream: rings doorbell iff any expert is CPU-only.
+    /// Rank 0 selects into the log itself; side-stream work reads the same ids after the fork.
+    int32_t* choices_r0(int layer, int rows) const;
     void ring_r0(int l, int rows, const float* x, const int32_t* ids, cudaStream_t st0);
-
-    /// 2b. The off-card choice log doubles as the Rank 0 window router's output: layer l's rows * k IDs, for deferred LRU
-    ///     promotion.
-    int32_t* choices_r0(int l) const;
 
     /// 3. Recorded on Rank 0 or Rank 1 side stream right after moe_local: records done_ev[rank][l/4] on 4-layer group boundaries.
     void mark_done(int rank, int l, cudaStream_t side);
@@ -129,10 +130,10 @@ public:
     bool prepare_behind_draft(TpWorker& worker, std::string& err);
 
     /// 6. Recorded at end of Rank 0 window (before sync): copies choice log D2H for next window's issue_copies.
-    void end_window_r0(int rows, cudaStream_t st0);
+    void end_window_r0(int slot, int rows, cudaStream_t st0);
 
-    /// Marks kept rows of last window before settle so only accepted tokens update LRU recency.
-    void settle_rows(int row0, int kept);
+    /// Only the session that generated the decisions can commit its kept prefix for the LRU.
+    bool settle_rows(int slot, int row0, int kept);
 
     /// Settles all in-flight copies on both GPUs, processes pending choices, and uploads tables to both streams.
     bool prompt_begin(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err);

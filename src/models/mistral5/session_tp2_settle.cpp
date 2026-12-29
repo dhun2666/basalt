@@ -51,7 +51,6 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     const int n = (int) kept;
     const bool full_win = (n == win_rows_);
     div_ready_ = false;
-    m_.tp_experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
@@ -179,6 +178,10 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     m_.tp_worker().run_pair([&] { ok0 = run_settle(0, e0); }, [&] { ok1 = run_settle(1, e1); });
     if (!ok0 || !ok1) {
         err = !ok0 ? e0 : e1;
+        return false;
+    }
+    if (!m_.tp_experts()->settle_rows(tp_slot_, win_row0_, n)) {
+        err = "tensor-mode route log does not match this slot's window";
         return false;
     }
     if (m_.mtp(0)) mtp_next_ = to;

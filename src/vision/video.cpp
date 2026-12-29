@@ -20,6 +20,7 @@
 
 #include "basalt/platform/clock.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
+#include "basalt/platform/cpu.hpp"
 
 namespace basalt::vision {
 
@@ -412,6 +413,7 @@ private:
     struct Job { ff::AVFrame* f; size_t slot; int cs, range; Turn turn; };
 
     void run() {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
         ff::SwsContext* sws = nullptr;
         int sw = 0, sh = 0, sf = -1, scs = -1, sr = -1;
         double ms = 0;

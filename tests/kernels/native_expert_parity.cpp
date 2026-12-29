@@ -9,6 +9,8 @@
 //     build/native_expert_parity --experts FILE [layer ...]   NVFP4 experts of a pack's experts.bin or a .basalt
 //     build/native_expert_parity --gemma4                     Gemma 4's NVFP4 and MXFP8 GELU experts, CPU and GPU
 //     build/native_expert_parity --gateless                   a gateless squared-ReLU MXFP4 expert, CPU and GPU
+//     build/native_expert_parity --flash-mxfp4                Mistral-5-Flash's gateless MXFP4 expert: 1536 latent x
+//                                                             7168 inner, clamp 16, CPU and GPU
 //     build/native_expert_parity --gu                         the gateless MXFP4 gate/up microbench, fused off and on
 //     build/native_expert_parity --gateless --down-sparse     also the column-major sparse W_down microbench (alone:
 //                                                             --down-sparse)
@@ -34,6 +36,8 @@ int main(int argc, char** argv) {
                              "       native_expert_parity --mxfp4 [GU]   (MXFP4 down at the deepseek41 geometry, CPU tier only)\n"
                              "       native_expert_parity --experts experts.bin|MODEL.basalt [layer ...]   (NVFP4)\n"
                              "       native_expert_parity --gemma4   (NVFP4 and MXFP8 GELU experts at Gemma 4's geometry)\n"
+                             "       native_expert_parity --gateless\n"
+                             "       native_expert_parity --flash-mxfp4   (Mistral-5-Flash 422B gateless MXFP4, 1536 x 7168, clamp 16)\n"
                              "       native_expert_parity --q5_1-min\n"
                              "       native_expert_parity --q8k-quant\n"
                              "       native_expert_parity --bf16-embd\n"
@@ -48,6 +52,17 @@ int main(int argc, char** argv) {
         return s;
     };
     const std::string mode = argv[1];
+    // CPU-only modes must run on a host without CUDA devices; every other mode needs a card and skips with 77
+    // when none is present, matching moe_mxfp8_test.cpp's --flash-mxfp4 path.
+    const bool cpu_only = mode == "--q8k-quant" || mode == "--cpu-synthetic" || mode == "--mxfp4";
+    if (!cpu_only) {
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
+            (void) cudaGetLastError();
+            std::printf("native_expert_parity %s: no CUDA device (non-pass, exit 77)\n", mode.c_str());
+            return 77;
+        }
+    }
     if (mode == "--q8k-quant") {
         failures += check_q8k_quant();
     } else if (mode == "--gemma4") {
@@ -57,6 +72,8 @@ int main(int argc, char** argv) {
         failures += check_down_colmajor(gpu());
         for (int i = 2; i < argc; ++i)
             if (std::string(argv[i]) == "--down-sparse") failures += bench_down_sparse(gpu());
+    } else if (mode == "--flash-mxfp4") {
+        failures += check_flash_mxfp4(gpu());
     } else if (mode == "--down-sparse") {
         failures += bench_down_sparse(gpu());
     } else if (mode == "--gu") {

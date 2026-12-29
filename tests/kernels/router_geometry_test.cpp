@@ -45,7 +45,7 @@ struct Dev {
 
 double score(double x, RouterGate g) {
     if (g == RouterGate::SqrtSoftplus) return std::sqrt(std::log1p(std::exp(x)));
-    if (g == RouterGate::Sigmoid) return 1.0 / (1.0 + std::exp(-x));
+    if (g == RouterGate::Sigmoid || g == RouterGate::SigmoidLogitBias) return 1.0 / (1.0 + std::exp(-x));
     return x;
 }
 
@@ -60,11 +60,12 @@ Pick host_pick(const float* logits, const float* bias, const RouterArgs& a) {
     std::vector<double> s(n), b(n);
     for (int e = 0; e < n; ++e) {
         s[e] = std::isnan(logits[e]) ? 0.0 : score(logits[e], a.gate);
-        // Softmax ranks the FP32 sum of logit and bias. Two sums can tie even when
-        // their FP64 values differ. Keep the unbiased weight calculation in FP64.
-        const float offset = bias ? bias[e] : 0.f;
-        const double rank = a.gate == RouterGate::Softmax ? logits[e] + offset : s[e] + offset;
-        b[e] = std::isnan(logits[e]) ? -INFINITY : rank;
+        const double key = a.gate == RouterGate::SigmoidLogitBias ? (double) logits[e] : s[e];
+        // Softmax ranking adds two floats on the GPU. A quarter-ulp increment
+        // ties in FP32, but not in the old double reference. Keep weights in FP64.
+        const float bias_e = bias ? bias[e] : 0.f;
+        b[e] = std::isnan(logits[e]) ? -INFINITY :
+               (a.gate == RouterGate::Softmax ? double(logits[e] + bias_e) : key + bias_e);
     }
     std::vector<int> idx(n);
     std::iota(idx.begin(), idx.end(), 0);
@@ -245,14 +246,37 @@ bool bf16_logits() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc==2 && std::strcmp(argv[1],"--cpu-oracle")==0) {
+        int bad=0;
+        for(float x : {0x1p-25f,0x1p-23f}) {
+            RouterArgs a{};a.n_expert=384; a.k=8; a.gate=RouterGate::Softmax;
+            std::vector<float> l(384),b(384); std::fill_n(l.data(),7,2.f);l[7]=l[383]=1.f;b[383]=x;
+            const auto ids=host_pick(l.data(),b.data(),a).ids;
+            const int expected=(x==0x1p-25f)?7:383;
+            std::printf("bias %a: expected %d observed %d\n", double(x),expected,ids.back());
+            if(ids!=std::vector<int>({0,1,2,3,4,5,6,expected})) ++bad;
+        }
+        for(auto gate:{RouterGate::SigmoidLogitBias,RouterGate::Sigmoid}) for(float d:{0.3f,0.5f}) {
+            RouterArgs a{512,5632,10,3.16f,gate,0.f,{}};
+            std::vector<float> l(512,-8.f),b(512); std::fill_n(l.data(),9,4.f);l[9]=1.f;l[10]=0.f;b[10]=d;
+            std::vector<int> order{0,1,2,3,4,5,6,7,8,9};
+            if(gate==RouterGate::Sigmoid) {order.pop_back();order.insert(d==0.5f?order.begin():order.end(),10);}
+            if(host_pick(l.data(),b.data(),a).ids!=order) ++bad;
+        }
+        std::printf("CPU bias cases: 6 checked, %d bad\n",bad);return bad?1:0;
+    }
+    const bool flash = argc == 2 && std::strcmp(argv[1], "--flash-only") == 0;
+    if (argc != 1 && !flash) return 2;
     int nd = 0;
     if (cudaGetDeviceCount(&nd) != cudaSuccess || nd < 1) {
         cudaGetLastError();
         std::printf("router_geometry_test: no CUDA device, skipped\n");
         return 77;
     }
-    if (!test_select() || !bf16_logits()) return 1;
+    // The default suite is unchanged. --flash-only exercises 5632 x 512 top-10 routing,
+    // not the separate 3072 x 768 or hard-coded router_logits_3072 specialization.
+    if (!flash && (!test_select() || !bf16_logits())) return 1;
     // A bias smaller than half an ulp leaves the eighth place tied. One ulp breaks the tie.
     {
         constexpr int NE = 384, K = 8;
@@ -269,10 +293,52 @@ int main() {
             router_select(dl.p, db.p, 1, a, di.p, dw.p, nullptr);
             if (cudaGetLastError() != cudaSuccess) return 1;
             const Pick want = host_pick(logits.data(), bias.data(), a);
-            if (want.ids.back() != (offset == 0x1p-25f ? K - 1 : NE - 1)) return 1;
+            if (want.ids.back() != (offset == 0x1p-25f ? K - 1 : NE - 1)) {
+                std::fprintf(stderr,"oracle bias=%a returned %d\n",double(offset),want.ids.back());return 1;
+            }
             compare("biased softmax", NE, K, (int) a.gate, true, 1, di.down(K), dw.down(K), {want}, false);
         }
     }
+    // Keep the full top-10 order, not just membership: 0.5 lifts expert 10 above all nine leaders
+    // in sigmoid space, whereas 0.3 places it last. Neither shifts it into the logit-space top 10.
+    for (float delta : {0.3f, 0.5f}) {
+        constexpr int NE = 512, K = 10;
+        std::vector<float> bias(NE, 0.f);
+        bias[K] = delta;
+        Dev<float> db(bias);
+        for (int T : {1, 4, 16, 32, 321, 2049}) {
+            std::vector<float> logits((size_t) T * NE, -8.f);
+            for (int t = 0; t < T; ++t) {
+                float* row = logits.data() + (size_t) t * NE;
+                std::fill_n(row, K - 1, 4.f);
+                row[K - 1] = 1.f;
+                row[K] = 0.f;
+            }
+            Dev<float> dl(logits), dw(T * K);
+            Dev<int32_t> di(T * K);
+            for (auto gate : {RouterGate::SigmoidLogitBias, RouterGate::Sigmoid}) {
+                const RouterArgs a{NE, 5632, K, 3.16f, gate, 0.f, {}};
+                const Pick ref = host_pick(logits.data(), bias.data(), a);
+                const std::vector<int> logit{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+                const std::vector<int> last{0, 1, 2, 3, 4, 5, 6, 7, 8, 10};
+                const std::vector<int> first{10, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+                const auto& expected = gate == RouterGate::SigmoidLogitBias ? logit : (delta == 0.5f ? first : last);
+                if (ref.ids != expected) {
+                    std::fprintf(stderr, "bias oracle failed: gate=%d delta=%.1f T=%d\n", (int) gate, delta, T);
+                    return 1;
+                }
+                router_select(dl.p, db.p, T, a, di.p, dw.p, nullptr);
+                if (const auto rc = cudaGetLastError(); rc != cudaSuccess) {
+                    std::fprintf(stderr, "bias router failed: gate=%d delta=%.1f T=%d: %s\n", (int) gate, delta, T,
+                                 cudaGetErrorString(rc));
+                    return 1;
+                }
+                compare("bias space", NE, K, (int) gate, true, T, di.down(T * K), dw.down(T * K),
+                        std::vector<Pick>(T, ref), false);
+            }
+        }
+    }
+    std::printf("Flash bias-space fixture: %ld tokens checked, %ld bad\n", g_checked, g_bad);
     // The largest selection spans exactly as many ranks as there are warp maxima.
     // First distribute tied winners across all warps, then put them all in the last warp.
     {
@@ -294,12 +360,13 @@ int main() {
     std::mt19937 rng(20261219);
     std::normal_distribution<float> nrm(0.f, 1.f);
     const int counts[] = {16, 24, 40, 96, 100, 112, 120, 128, 160, 200, 256, 384, 480, 512};
-    const int ks[] = {1, 4, 8};
+    const int ks[] = {1, 4, 8, 10};
     for (int ne : counts)
         for (int k : ks)
-            for (int g = 0; g < 3; ++g)
+            for (int g = 0; g < 4; ++g)
                 for (int has_bias = 0; has_bias < 2; ++has_bias)
-                  for (int nd_embd : {256, 2304, 3072}) {   // 2304 and 3072 take the wide logits paths from 32 and 64 tokens
+                  for (int nd_embd : {256, 2304, 3072, 5632}) {   // 2304, 3072 and 5632 take the wide logits paths from 32 and 64 tokens
+                    if (flash ? (nd_embd!=5632 || ne!=512 || k!=10) : k==10) continue;
                     RouterArgs a;
                     a.n_expert = ne;
                     a.n_embd = nd_embd;

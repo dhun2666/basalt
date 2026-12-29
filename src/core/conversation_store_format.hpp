@@ -24,7 +24,7 @@ namespace conversation_store_format {
 constexpr char kMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'C', 'V'};
 constexpr uint64_t kAlign = 4096;
 constexpr uint64_t kBlock = 1ull << 20;    // one hash per block
-constexpr uint64_t kStage = 8ull << 20;    // one write
+constexpr uint64_t kStage = 32ull << 20;    // one write
 constexpr uint64_t kPiece = 4ull << 20;    // one read
 constexpr int kReaders = 8;                // reads in flight
 constexpr uint64_t kSpaceFloor = 4ull << 30;   // a write leaves this much of the volume free

@@ -115,6 +115,12 @@ private:
 
     int32_t find_merge(int32_t left, int32_t right, uint32_t& rank) const;
     void merge_scan(int32_t* sym, size_t count, std::vector<int32_t>& out) const;
+    struct MergeScratch {
+        std::vector<int32_t> sym, next, prev;
+        std::vector<uint8_t> dead;
+        std::vector<HeapItem> heap;
+    };
+    bool merge_piece_with(const uint8_t* p, size_t n, MergeScratch& sc, std::vector<int32_t>& out, std::string& err) const;
     bool merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out, std::string& err);
     bool encode_plain(std::string_view text, std::vector<int32_t>& out, std::string& err);
     void memo_grow();

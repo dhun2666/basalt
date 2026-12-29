@@ -1,3 +1,7 @@
+#ifdef __linux__
+#include <sched.h>
+#include <unistd.h>
+#endif
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -354,17 +358,19 @@ int Runtime::init_protocol() {
     // away, or pressed Esc): the flag is checked between prompt chunks and between verify windows.
     reader_stop_.store(false);
     reader_ = std::thread([&] {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
         // read(2) on the descriptor, not std::cin: glibc's exit() flushes every stdio stream and waits for
         // stdin's lock, which getline holds while it waits for input - an engine ending on an error (every
         // std::exit) would hang in exit(), and the server would wait for it forever
         std::string l, buf;
-        char chunk[4096];
+        std::vector<char> chunk_vec(262144);
+        char* const chunk = chunk_vec.data();
         // the next bytes of stdin, waited for in slices so that the runtime's end stops this thread before its state
         // goes; -2 when it has
         auto read_some = [&]() -> std::ptrdiff_t {
             while (!basalt::platform::pipe_wait_readable(0, 100))
                 if (reader_stop_.load()) return -2;
-            return (std::ptrdiff_t) basalt::platform::pipe_read(0, chunk, sizeof chunk);
+            return (std::ptrdiff_t) basalt::platform::pipe_read(0, chunk, chunk_vec.size());
         };
         auto getline_fd = [&](std::string& out) -> bool {
             for (;;) {
@@ -603,6 +609,7 @@ int Runtime::announce() {
         const int limit = o.stall_seconds;   // one step (a prompt layer, a verify window) takes seconds
         if (limit > 0)
             std::thread([limit] {
+                (void) basalt::platform::pin_current_thread_to_helper_cpus();
                 basalt::core::Progress& p = basalt::core::progress();
                 uint64_t last = p.beats.load(), ticks_at = p.ticks.load();
                 auto since = std::chrono::steady_clock::now();

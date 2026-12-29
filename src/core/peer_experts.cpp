@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 
 namespace basalt::core {
 
@@ -445,6 +446,9 @@ bool PeerExperts::idle(std::string& err) {
         // spin on the stream (a blocking sync would sleep the pool thread and wake it late)
         cudaError_t e;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#endif
         }
         if (!ck(e, "finish", err)) return false;
     }
@@ -730,6 +734,7 @@ bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_
               [](const Copy& x, const Copy& y) { return std::less<const uint8_t*>()(x.src, y.src); });
     wake_failed_ = false;
     wake_thread_ = std::thread([this, ready, copies = std::move(copies)] {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
         On on(device_);
         for (const Copy& c : copies)
             if (!ready(c.src, c.bytes) ||

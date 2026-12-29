@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+_SSE_DUMPS = json.JSONEncoder(ensure_ascii=False).encode
 import time
 import uuid
 from contextlib import closing
@@ -160,7 +161,7 @@ class ChatRoutes:
 
         def send(e):
             self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                             json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                             _SSE_DUMPS(e).encode() + b"\n\n")
 
         more = getattr(self.svc.engine, "has_buffered_token", None)
         try:

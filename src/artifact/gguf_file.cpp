@@ -461,6 +461,18 @@ const MetaValue* GgufFile::get(const std::string& key) const {
     return it == meta_.end() ? nullptr : &it->second;
 }
 
+const uint8_t* GgufFile::tensor_data(const TensorInfo& t) const {
+    if (t.file_path.empty() || t.file_path == data_path_) return base_ + data_start_ + t.offset;
+    auto it = extra_maps_.find(t.file_path);
+    if (it == extra_maps_.end()) {
+        std::string why;
+        auto m = platform::MappedFile::open_ro(t.file_path, &why);
+        if (!m) throw std::runtime_error(why);
+        it = extra_maps_.emplace(t.file_path, std::move(*m)).first;
+    }
+    return it->second.data() + t.offset;
+}
+
 void GgufFile::open() {
     // A read-only view: the pages are the cache manager's or page cache's, demand faulted, and nothing here writes
     // to them.
@@ -468,7 +480,8 @@ void GgufFile::open() {
     const auto& reg = gguf_virtual_registry();
     const auto it = range_bytes_ ? reg.end() : reg.find(path_);
     const bool is_virtual = it != reg.end();
-    auto m = platform::MappedFile::open_ro(is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_, &why);
+    data_path_ = is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_;
+    auto m = platform::MappedFile::open_ro(data_path_, &why);
     if (!m) throw std::runtime_error(why);
     map_ = std::move(*m);
     base_ = map_.data();
@@ -493,6 +506,7 @@ void GgufFile::open() {
 }
 
 void GgufFile::close() {
+    extra_maps_.clear();
     map_.reset();
     base_ = nullptr;
 }
@@ -588,7 +602,7 @@ const TensorInfo* GgufModel::find(const std::string& name, size_t* shard) const 
 bool GgufModel::in_bounds(const TensorInfo& t, size_t s) const {
     const GgufFile& g = *shards_[s];
     const uint64_t bytes = tensor_payload_bytes(t);
-    const uint64_t payload = g.file_size() - g.data_start();
+    const uint64_t payload = t.file_path.empty() ? g.file_size() - g.data_start() : t.alt_file_size;
     return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
 }
 

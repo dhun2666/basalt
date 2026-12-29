@@ -97,7 +97,7 @@ uint64_t cell_bytes(const Geometry&, KvFmt, bool) { return 0; }
 uint64_t scratch_bytes(const Geometry&, int, int, int64_t, bool) { return 0; }
 uint64_t ImageEncoder::staged_bytes(const Geometry&) { return 0; }
 uint64_t draft_head_bytes(const Geometry&, size_t) { return 0; }
-std::string read_draft_ids(int, std::vector<int32_t>&, std::string&, std::string&) { return {}; }
+std::string read_draft_ids(int, std::vector<int32_t>&, std::string&, std::string&, int) { return {}; }
 }  // namespace basalt::models::mistral5
 
 int main() {
@@ -312,6 +312,7 @@ int main() {
         ask.req.sessions = 1;
         ask.req.vision = true;
         plan_memory(ask, missing);
+        t.req.sessions = 1;   // each slot adds its routing readback to the pinned bytes compared below
         available = t.host_available = 3 * GiB;
         plan_memory(t, tight);
         Pack pack;
@@ -321,7 +322,7 @@ int main() {
             image.host.pinned != text.host.pinned + ImageEncoder::staged_bytes_full(pack.geo) ||
             tight.host.pinned != text.host.pinned + ImageEncoder::staged_bytes_ring(pack.geo) || tight.why.empty() ||
             missing.why.find("no image encoder") == std::string::npos ||
-            multi.why.find("--max-running 1") == std::string::npos) {
+            !multi.why.empty()) {   // X870E: this tree runs several slots in tensor mode
             std::fprintf(stderr, "tensor vision: %s / %s / %s / %s\n", text.why.c_str(), image.why.c_str(),
                          missing.why.c_str(), multi.why.c_str());
             ++failures;

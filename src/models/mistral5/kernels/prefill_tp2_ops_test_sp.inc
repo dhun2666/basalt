@@ -515,7 +515,7 @@ void test_sp_multipass() {
     bk::tp_sync_free(sync);
 }
 
-void test_idx_prepare_pack_unpack() {
+void test_idx_prepare_pack_unpack(m5::KvFmt fmt) {
     CK(cudaSetDevice(0));
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
@@ -537,7 +537,7 @@ void test_idx_prepare_pack_unpack() {
     for (int64_t cs : {(int64_t) 0, (int64_t) 192}) {
         const int64_t stride = cs ? cs : (int64_t) m5::kIdxRowBytes;
         DBuf<uint8_t> didx_r(0, (size_t) kCap * (size_t) stride), didx_g(0, (size_t) kCap * (size_t) stride);
-        m5::SdsaCache sc_r{nullptr, didx_r.p, m5::KvFmt::Int8, cs}, sc_g{nullptr, didx_g.p, m5::KvFmt::Int8, cs};
+        m5::SdsaCache sc_r{nullptr, didx_r.p, fmt, cs}, sc_g{nullptr, didx_g.p, fmt, cs};
         m5::idx_prepare(dq.p, dkw.p, kLd, dkn.p, dkb.p, eps, dpos.p, kR, kH, hs, sc_r, dqf_r.p, dqw_r.p, st);
         m5::idx_prepare_pack(dq.p, dkw.p, kLd, dkn.p, dkb.p, eps, kR, kH, hs, dpk.p, st);
         m5::idx_prepare_unpack(dpk.p, dpos.p, kR, kH, sc_g, dqf_g.p, dqw_g.p, st);

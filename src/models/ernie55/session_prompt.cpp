@@ -1,5 +1,6 @@
 // src/models/ernie55/session_prompt.cpp - ERNIE-5.5-Flash session: the prompt file reader, the prompt buffers and the opening and release of a prompt on each card.
 #include "models/ernie55/session_internal.hpp"
+#include "basalt/platform/cpu.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -8,6 +9,7 @@ void PromptFileReader::ensure_started() {
     workers.reserve(kWorkers);
     for (int i = 0; i < kWorkers; ++i) {
         workers.emplace_back([this]() {
+            (void) basalt::platform::pin_current_thread_to_helper_cpus();
             uint64_t my_gen = 0;
             for (;;) {
                 int local_n = 0;

@@ -425,6 +425,18 @@ if(BUILD_TESTING)
   basalt_embed_manifest(model_file_test)
   basalt_cpu_test(NAME model_file_test COMMAND model_file_test)
   set_tests_properties(model_file_test PROPERTIES TIMEOUT 60)
+  # meta.base_pack / base_sections inheritance: sections, validation, overrides and the shared-file GGUF view
+  add_executable(model_file_base_pack_test tests/core/model_file_base_pack_test.cpp)
+  target_include_directories(model_file_base_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(model_file_base_pack_test PRIVATE model_file)
+  basalt_embed_manifest(model_file_base_pack_test)
+  basalt_cpu_test(NAME model_file_base_pack_test COMMAND model_file_base_pack_test)
+  set_tests_properties(model_file_base_pack_test PROPERTIES TIMEOUT 60)
+  if(Python3_Interpreter_FOUND)
+    basalt_cpu_test(NAME model_file_base_pack_py_test
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/model_file_base_pack_test.py)
+    set_tests_properties(model_file_base_pack_py_test PROPERTIES TIMEOUT 60)
+  endif()
   # a PLE key held unquantized in the dense index stays in the arena; a quantized key row loads as before
   add_executable(native_dense_ple_key_test tests/core/native_dense_ple_key_test.cpp)
   target_link_libraries(native_dense_ple_key_test PRIVATE model_qwen4exp_engine models)

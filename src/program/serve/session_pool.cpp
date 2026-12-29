@@ -482,15 +482,19 @@ bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
     const IdleYieldPlan plan = plan_idle_yield(candidates, busy_now(), kParkAfterBusy);
     if (plan.ripe.empty() && plan.preempt.empty()) return true;
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
+    // X870E: a read this long is slower when it borrows the experts' slots than when the idle conversations first move
+    // to RAM, so they all leave, whatever their age and the room. The one this read continues stays (park_keep).
+    constexpr int64_t kLongReadTokens = 16384;
+    const bool long_read = tokens >= kLongReadTokens && conversations.has_value();
     int parked = 0;
     bool ok = true;
-    if (!plan.ripe.empty() && s.prompt_room_wanted(tokens) > 0) {
+    if (!plan.ripe.empty() && (long_read || s.prompt_room_wanted(tokens) > 0)) {
         for (const int slot : plan.ripe) {
             bool beside_failed = false;
             const bool left = pool_park(slot, true, &beside_failed);
             ok = !beside_failed;
             if (left) ++parked;
-            if (!ok || (left && s.prompt_room_wanted(tokens) == 0)) break;
+            if (!ok || (!long_read && left && s.prompt_room_wanted(tokens) == 0)) break;
         }
     }
     int preempted = 0;
@@ -501,7 +505,7 @@ bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
             rem.clear();
             for (size_t j = i; j < plan.preempt.size(); ++j)
                 rem.push_back(sessions_[(size_t) (plan.preempt[j] >= 0 ? plan.preempt[j] : 0)].get());
-            if (s.prompt_preempt_wanted(0, tokens, rem.data(), (int) rem.size()) == 0) break;
+            if (!long_read && s.prompt_preempt_wanted(0, tokens, rem.data(), (int) rem.size()) == 0) break;
             bool beside_failed = false;
             const bool left = pool_park(plan.preempt[i], true, &beside_failed);
             ok = !beside_failed;

@@ -166,6 +166,17 @@ def log_unparsed(line: str, log) -> None:
         pass
 
 
+def _widen_pipe(stream) -> None:
+    if stream is None:
+        return
+    try:
+        import fcntl, sys
+        if sys.platform.startswith("linux"):
+            fcntl.fcntl(stream.fileno(), 1031, 1048576)   # F_SETPIPE_SZ = 1 MiB
+    except Exception:
+        pass
+
+
 def frame_pipes(proc, stderr_pipe: bool) -> None:
     """Frame a child's pipes on `\n` alone, both directions: the text-mode default for a pipe writes `\r\n` on
     Windows, and ends a line at a `\r` that belongs to the line rather than ending it.  Only Popen's own text
@@ -176,6 +187,8 @@ def frame_pipes(proc, stderr_pipe: bool) -> None:
         proc.stdout.reconfigure(newline="\n")
     if stderr_pipe and isinstance(proc.stderr, io.TextIOWrapper):
         proc.stderr.reconfigure(newline="\n")
+    for s in (proc.stdin, proc.stdout, proc.stderr if stderr_pipe else None):
+        _widen_pipe(s)
 
 
 def pump_lines(stream, sink) -> None:

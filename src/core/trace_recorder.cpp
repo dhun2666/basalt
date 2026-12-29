@@ -5,6 +5,7 @@
 #include "basalt/core/trace_recorder.hpp"
 
 #include "basalt/core/trace.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/system.hpp"
 
@@ -208,6 +209,7 @@ uint64_t Recorder::dropped() const {
 }
 
 void Recorder::thread_main() {
+    (void) basalt::platform::pin_current_thread_to_helper_cpus();
     for (;;) {
         bool req = false, stop = false;
         std::string reason;

@@ -1,9 +1,10 @@
 // src/models/mistral5/tp_experts.cpp - Dual-GPU TP=2 routed-expert store public lifecycle & tier methods.
 #include "models/mistral5/tp_experts_impl.hpp"
-
+#include "basalt/kernels/window_segs.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/expert_spill.hpp"
+
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -93,29 +94,51 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
     p.act_stride = (p.act_stride + 63) / 64 * 64;
     const cpu::PoolAffinity aff = cfg.pool_affinity_given ? cfg.pool_affinity : cpu::PoolAffinity::All;
     p.pool = std::make_unique<cpu::ExpertPool>(cpu::start_pool_workers(cfg.pool_workers, cfg.pool_affinity_given, aff), aff);
-    // the RAM tier: every expert of every layer, one span a layer, read in the start's one pass
-    for (int l = 0; l < p.NL; ++l) p.ram_total += core::ram_padded(p.blob_bytes(l) * (uint64_t) p.NE);
+    // The host expert tier: normally every expert of every layer is copied into one span a layer (pinned when
+    // possible); a large model (Mistral 5 Flash, 206.4 GiB of experts) instead maps the pack's experts section
+    // read-only so the 96 GB cards can hold the hot slots without requiring all experts resident in host RAM.
+    p.file_backed = cfg.file_backed;
+    if (p.file_backed) {
+        std::string map_err;
+        const std::string& map_path = cfg.experts_range.path.empty() ? cfg.path : cfg.experts_range.path;
+        auto mapped = platform::MappedFile::open_ro(map_path, &map_err,
+                                                     platform::MapOptions{cfg.experts_range.offset,
+                                                                          cfg.experts_range.bytes, false});
+        if (!mapped)
+            return refuse(err, "cannot map the experts section (" + map_err + ")");
+        p.host_map = std::move(*mapped);
+        p.ram_total = 0;
+        p.pinned.assign((size_t) p.NL, 0);
+        basalt::log::info("basalt mistral5", "tensor-mode experts: file-backed host tier (%.1f GiB mapped read-only)",
+                          (double) cfg.experts_range.bytes / 1073741824.0);
+    } else {
+        for (int l = 0; l < p.NL; ++l) p.ram_total += core::ram_padded(p.blob_bytes(l) * (uint64_t) p.NE);
+        const bool huge = !core::pin_reaches_cma(p.ram_total);
+        p.ram.resize((size_t) p.NL);
+        const int file = cfg.fd >= 0 ? reads.file_fd(cfg.fd) : reads.file(cfg.path);
+        for (int l = 0; l < p.NL; ++l) {
+            const uint64_t span = p.blob_bytes(l) * (uint64_t) p.NE;
+            if (!p.ram[(size_t) l].allocate(span, true, huge, /*all_devices=*/true))
+                return refuse(err, "cannot allocate the RAM expert tier (" + std::to_string(p.ram_total >> 20) + " MiB)");
+            core::LoadItem it;
+            it.file = file;
+            it.off = cfg.experts_range.offset + cfg.layers[(size_t) l].offset;
+            it.bytes = span;
+            it.host = p.ram[(size_t) l].data();
+            reads.add(it);
+        }
+        reads.planned_ram_bytes += p.ram_total;
+    }
+    // 0.11 (54b35a37f): check the host tier against --resident-budget-gib, host capacity, pending pinned buffers and
+    // reserve.  A file-backed (Flash) store has ram_total 0 and only the staged host bytes count.
     if (!tp_ram_fits(p.ram_total, cfg.resident_budget, platform::pinnable_memory(), cfg.host_staging,
                      platform::ram_reserve(), err)) return false;
-    const bool huge = !core::pin_reaches_cma(p.ram_total);
-    p.ram.resize((size_t) p.NL);
-    const int file = reads.file_fd(cfg.fd);
-    for (int l = 0; l < p.NL; ++l) {
-        const uint64_t span = p.blob_bytes(l) * (uint64_t) p.NE;
-        if (!p.ram[(size_t) l].allocate(span, true, huge, /*all_devices=*/true))
-            return refuse(err, "cannot allocate the RAM expert tier (" + std::to_string(p.ram_total >> 20) + " MiB)");
-        core::LoadItem it;
-        it.file = file;
-        it.off = cfg.experts_range.offset + cfg.layers[(size_t) l].offset;
-        it.bytes = span;
-        it.host = p.ram[(size_t) l].data();
-        reads.add(it);
-    }
-    reads.planned_ram_bytes += p.ram_total;
     const size_t tn = p.tab_n();
     p.owner.assign(tn, kCpu), p.on_gpu.assign(tn, 0), p.slot.assign(tn, -1);
     p.looks.assign(tn, 0), p.uses.assign(tn, 0), p.stamp.assign(tn, 0);
-    for (int b = 0; b < 2; ++b) p.kept[b].assign((size_t) p.rows_cap, 0);
+    if (cfg.sessions < 1 || cfg.sessions > kernels::kWindowSegsMax || tp_route_stride(p.rows_cap, p.k) > p.pairs)
+        return refuse(err, "invalid session count or route log capacity");
+    p.logs.resize((size_t) cfg.sessions);
     p.quant.assign((size_t) p.rows_cap, 0);
     p.ids_snap.assign((size_t) p.pairs, -1);
     p.jobs.resize((size_t) p.pairs);
@@ -125,17 +148,21 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
 
 bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
-    p.pins = core::pin_ram_spans(p.ram, /*mapped=*/false);
-    p.pinned.assign((size_t) p.NL, 0);
-    int unpinned = 0;
-    for (size_t l = 0; l < (size_t) p.NL; ++l) {
-        p.pinned[l] = l < p.pins.size() && (p.pins[l].registered_bytes > 0 || p.ram[l].allocation_pinned());
-        unpinned += !p.pinned[l];
+    if (!p.file_backed) {
+        p.pins = core::pin_ram_spans(p.ram, /*mapped=*/false);
+        p.pinned.assign((size_t) p.NL, 0);
+        int unpinned = 0;
+        for (size_t l = 0; l < (size_t) p.NL; ++l) {
+            p.pinned[l] = l < p.pins.size() && (p.pins[l].registered_bytes > 0 || p.ram[l].allocation_pinned());
+            unpinned += !p.pinned[l];
+        }
+        if (unpinned)
+            basalt::log::warn("basalt mistral5", "tensor-mode experts: %d of %d RAM layers not pinned (never promoted)", unpinned, p.NL);
     }
-    if (unpinned)
-        basalt::log::warn("basalt mistral5", "tensor-mode experts: %d of %d RAM layers not pinned (never promoted)", unpinned, p.NL);
     p.acts = (uint8_t*) platform::alloc_aligned(p.act_stride * (size_t) p.rows_cap, 64);
     if (!p.acts) return refuse(err, "cannot allocate the CPU activations");
+    // Only a pinned layer can enqueue promotions waiting on the per-group events.
+    p.can_promote = !p.cfg.diag_tier_frozen && std::any_of(p.pinned.begin(), p.pinned.end(), [](uint8_t x) { return x != 0; });
     if (!p.alloc_tables(worker, err)) return false;
     std::vector<int32_t> filled[2];
     for (int l = 0; l < p.NL; ++l) {
@@ -149,8 +176,11 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     }
     std::vector<uint64_t> bbs((size_t) p.NL);
     for (int l = 0; l < p.NL; ++l) bbs[(size_t) l] = p.blob_bytes(l);
-    p.sparse_down_on = tp_ex_sparse::enable_sparse_down(p.NL, p.NE, p.width, p.cfg.n_ff_exp, bbs, p.ram, p.fmt,
-                                                        p.down_off, p.down_bytes);
+    p.sparse_down_on = false;
+    p.down_off = p.down_bytes = 0;
+    if (!p.file_backed)
+        p.sparse_down_on = tp_ex_sparse::enable_sparse_down(p.NL, p.NE, p.width, p.cfg.n_ff_exp, bbs, p.ram, p.fmt,
+                                                            p.down_off, p.down_bytes);
     if (!p.fill(worker, filled, err)) return false;
     const uint64_t all = p.all_layers_mask();
     p.place(worker, all);
@@ -158,7 +188,10 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     bool synced[2] = {true, true};
     for (int r = 0; r < 2; ++r) p.on_rank(r, worker, [&] { synced[r] = cudaStreamSynchronize(nullptr) == cudaSuccess; });
     if (!synced[0] || !synced[1]) return refuse(err, "the tables did not upload");
-    p.server = std::thread([&p] { p.serve(); });
+    p.server = std::thread([&p] {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
+        p.serve();
+    });
     int64_t n[3] = {0, 0, 0};
     for (const uint8_t o : p.owner) ++n[o];
     basalt::log::info("basalt mistral5", "tensor-mode experts: %lld on GPU %d, %lld on GPU %d, %lld through rank 0's doorbell "
@@ -182,7 +215,6 @@ bool TpExpertStore::begin_window(cudaStream_t st0, cudaStream_t st1, TpWorker& w
     Impl& p = *impl_;
     if (failed(err)) return false;
     p.wake();
-    p.close_logs();   // the windows before have run: their logs may be learned
     return p.ready(st0, st1, worker, err, false);
 }
 
@@ -191,11 +223,13 @@ void TpExpertStore::ring_r0(int l, int rows, const float* x, const int32_t* ids,
     moe_ring(ids, rows, p.k, ring_tab_r0(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, st0);
 }
 
-int32_t* TpExpertStore::choices_r0(int l) const { return impl_->d_log + (size_t) l * impl_->pairs; }
+int32_t* TpExpertStore::choices_r0(int layer, int rows) const {
+    return impl_->d_log + (size_t) layer * tp_route_stride(rows, impl_->k);
+}
 
 void TpExpertStore::mark_done(int rank, int l, cudaStream_t side) {
     Impl& p = *impl_;
-    if (l < 0 || l >= p.NM || ((l + 1) % 4 != 0 && l + 1 < p.NM)) return;
+    if (!p.can_promote || l < 0 || l >= p.NM || ((l + 1) % 4 != 0 && l + 1 < p.NM)) return;
     if (const cudaError_t ce = record(p.done_ev[rank & 1][(size_t) (l / 4)], side); ce != cudaSuccess)
         p.fail(std::string("rank ") + std::to_string(rank & 1) + " layer event: " + cudaGetErrorString(ce));
 }
@@ -214,34 +248,28 @@ bool TpExpertStore::prepare_behind_draft(TpWorker& worker, std::string& err) {
     return p.upload(nullptr, nullptr, worker, err, mask, /*bg_copy=*/true);
 }
 
-void TpExpertStore::end_window_r0(int rows, cudaStream_t st0) {
+void TpExpertStore::end_window_r0(int slot, int rows, cudaStream_t st0) {
     Impl& p = *impl_;
-    // a free buffer, else the older one (its window's choices are dropped)
-    const int b = p.log_rows[0] <= 0 ? 0 : p.log_rows[1] <= 0 ? 1 : (p.log_seq[0] < p.log_seq[1] ? 0 : 1);
-    p.log_rows[b] = std::min(rows, p.rows_cap);
-    p.log_closed[b] = false;
-    p.log_seq[b] = ++p.log_next;
-    p.log_last = b;
-    std::fill(p.kept[b].begin(), p.kept[b].end(), (uint8_t) 0);
-    p.log_on[b] = p.on_gpu;
-    cudaError_t ce = cudaMemcpyAsync(p.h_log[b], p.d_log, (size_t) p.NL * p.pairs * sizeof(int32_t), cudaMemcpyDeviceToHost, st0);
-    if (ce == cudaSuccess) ce = record(p.log_ev[b], st0);
+    if ((size_t) slot >= p.logs.size() || rows < 1 || rows > p.rows_cap) return p.fail("invalid route log slot or width");
+    auto& log = p.logs[(size_t) slot];
+    log.window.begin(rows, ++p.log_next);
+    log.on = p.on_gpu;
+    const size_t bytes = (size_t) p.NM * tp_route_stride(rows, p.k) * sizeof(int32_t);
+    cudaError_t ce = cudaMemcpyAsync(log.ids, p.d_log, bytes, cudaMemcpyDeviceToHost, st0);
+    if (ce == cudaSuccess) ce = record(log.ready, st0);
     if (ce == cudaSuccess) ce = record(p.win_ev, st0);
     if (ce == cudaSuccess) p.win_armed = true;
     if (ce != cudaSuccess) p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
 }
 
-void TpExpertStore::settle_rows(int row0, int kept) {
-    Impl& p = *impl_;
-    const int b = p.log_last;
-    if (b < 0 || p.log_rows[b] <= 0) return;
-    for (int r = std::max(row0, 0); r < row0 + kept && r < p.log_rows[b]; ++r) p.kept[b][(size_t) r] = 1;
+bool TpExpertStore::settle_rows(int slot, int row0, int kept) {
+    return (size_t) slot < impl_->logs.size() && impl_->logs[(size_t) slot].window.settle(row0, kept);
 }
 
 bool TpExpertStore::prompt_begin(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
     if (failed(err)) return false;
-    p.settle(worker); p.close_logs(); p.learn(); p.issue(worker); p.settle(worker);
+    p.settle(worker); p.learn(); p.issue(worker); p.settle(worker);
     return !failed(err) && p.ready(st0, st1, worker, err, true);
 }
 

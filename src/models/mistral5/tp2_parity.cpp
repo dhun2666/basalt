@@ -488,19 +488,24 @@ int main(int argc, char** argv) {
         std::printf("mistral5_tp2_parity: SKIP (model not found at %s)\n", model_path.c_str());
         return kSkipCode;
     }
-    if (!tier_vram_given) {
+    // The shipped routing profile must match the pack's expert geometry: 37 ranked layers (36 MoE + MTP) for the
+    // 92x512 Flash pack, 29 (28 MoE + MTP) for the 72x512 Nano pack.
+    m5::Pack meta;
+    std::string perr;
+    const bool pack_ok = m5::open_pack(model_path, meta, perr);
+    if (!tier_vram_given && pack_ok && meta.geo.n_used > 0) {
         // Default Pass 1 and Pass 2 to top_k experts/layer: both 1-GPU ExpertTier (floor == per_layer == top_k) and
         // TpExpertStore (fixed split across both ranks) then place the exact same top_k ranked experts per layer on
         // GPU and the rest on CPU, isolating tensor-mode math from tier-size differences across VRAM sizes and CPUs.
-        m5::Pack meta;
-        std::string perr;
-        if (m5::open_pack(model_path, meta, perr) && meta.geo.n_used > 0) tier_vram = meta.geo.n_used;
+        tier_vram = meta.geo.n_used;
     }
 
     std::string root = basalt::platform::install_root();
     if (root.empty()) root = ".";
     const std::string bench_dir = root + "/data/bench/mistral5";
-    std::string profile_path = root + "/data/profiles/mistral5-72x512.prof";
+    const int profile_layers = meta.geo.n_moe + (meta.geo.mtp_layers > 0 ? 1 : 0);
+    const bool flash_geo = pack_ok && (meta.geo.n_embd == 5632 || profile_layers == 37);
+    std::string profile_path = root + "/data/profiles/" + (flash_geo ? "mistral5-92x512.prof" : "mistral5-72x512.prof");
     uint64_t psize = 0;
     if (!basalt::platform::file_size(profile_path, psize)) profile_path.clear();
 

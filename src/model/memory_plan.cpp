@@ -146,7 +146,8 @@ TierFit plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string
         PeerSpec s;
         s.deal = PeerDeal::Blocks;
         for (uint64_t b : t.blob) s.unit.push_back((b + 255) / 256 * 256);
-        s.block_most = t.n_expert;
+        if (peers->peer_layers > 0 && (size_t) peers->peer_layers < s.unit.size()) s.unit.resize((size_t) peers->peer_layers);
+        s.block_most = peers->block_limit > 0 ? std::min(t.n_expert, peers->block_limit) : t.n_expert;
         s.reserve = peers->reserve;
         s.reserves = peers->reserves;
         s.main_holds_all = plan_tier(t).room >= t.n_expert;
@@ -167,6 +168,14 @@ TierFit plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string
     const int64_t held = std::min<int64_t>(f.start + f.peer, t.n_expert);
     p.host.experts += std::max<int64_t>(0, (int64_t) t.n_expert - held) * n_layers;
     p.host.expert_bytes += (uint64_t) f.ram * f.one_each_ram;
+    // The main-only tail (e.g. the MTP block) has no peer homes to subtract from RAM.
+    if (peers && peers->peer_layers > 0 && peers->peer_layers < n_layers && f.peer > 0) {
+        const int64_t missing = held - std::min<int64_t>(f.start, t.n_expert);
+        for (size_t i = (size_t) peers->peer_layers; i < t.blob.size(); ++i) {
+            p.host.experts += missing;
+            p.host.expert_bytes += (uint64_t) f.peer * t.blob[i];
+        }
+    }
     return f;
 }
 

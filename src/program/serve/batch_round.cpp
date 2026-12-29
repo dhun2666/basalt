@@ -12,6 +12,7 @@
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
 
@@ -83,6 +84,7 @@ struct Runtime::SplitPipe {
         if (worker.joinable()) return;
         stop = false;
         worker = std::thread([this] {
+            (void) basalt::platform::pin_current_thread_to_helper_cpus();
             for (;;) {
                 SplitPipeJob* job = nullptr;
                 {

@@ -2,6 +2,7 @@
 // This file: the memory the host can give (the cgroup and /proc readers), the RAM budget, the memory watchdog and the
 // RAM guard.
 #include "memory_internal.hpp"
+#include "basalt/platform/cpu.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -410,6 +411,7 @@ struct MemoryWatchdog {
             stop = false;
         }
         thread = std::thread([this, floor_bytes] {
+            (void) pin_current_thread_to_helper_cpus();
             for (;;) {
                 {
                     std::lock_guard<std::mutex> lk(wait_mu);
@@ -696,6 +698,7 @@ void start_ram_guard(uint64_t floor_bytes) {
     g_guard_floor = floor_bytes;
     if (g_guard_on.exchange(true)) return;
     std::thread([] {
+        (void) pin_current_thread_to_helper_cpus();
 #if defined(_WIN32)
         bool logged_reclaim = false;
         uint64_t avail_after = 0;   // the reading right after the last give-back

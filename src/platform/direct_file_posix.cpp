@@ -22,6 +22,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<linux/io_uring.h>)
@@ -68,7 +69,22 @@ struct DirectFile::Impl {
             uint64_t tag = 0;
         };
 
+#if defined(IOSQE_FIXED_FILE)
+        // `IORING_OP_READ_FIXED` and `IORING_REGISTER_BUFFERS` are enum constants, not macros, so testing them with
+        // `#ifdef` would silently disable fixed I/O. IOSQE_FIXED_FILE is the UAPI header's feature macro for the
+        // fixed-file/fixed-buffer family; runtime support is probed through IORING_REGISTER_PROBE below.
+        struct FixedRegion {
+            uintptr_t base = 0;
+            size_t bytes = 0;
+            uint16_t buf_index = 0;
+        };
+        bool fixed_read = false;
+        std::vector<FixedRegion> fixed_regions;
+#endif
+
         bool active = false;
+        bool coop_taskrun = false;
+        bool fixed_file = false;
         int ring_fd = -1;
         int evfd = -1;
         void* sq_ptr = MAP_FAILED;
@@ -78,6 +94,7 @@ struct DirectFile::Impl {
         uint32_t* sq_head = nullptr;
         uint32_t* sq_tail = nullptr;
         uint32_t* sq_mask = nullptr;
+        uint32_t* sq_flags = nullptr;
         uint32_t* sq_array = nullptr;
         struct io_uring_sqe* sqes = nullptr;
         uint32_t* cq_head = nullptr;
@@ -95,12 +112,22 @@ struct DirectFile::Impl {
         std::deque<Completion> ready;
         std::mutex wake_mu;
 
-        bool init(uint32_t entries) {
+        bool init(uint32_t entries, int file_fd = -1) {
             cleanup_resources();
             evfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
             if (evfd < 0) return false;
             struct io_uring_params p{};
+#if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
+            p.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+#elif defined(IORING_SETUP_COOP_TASKRUN)
+            p.flags = IORING_SETUP_COOP_TASKRUN;
+#endif
             ring_fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
+            coop_taskrun = ring_fd >= 0 && p.flags != 0;
+            if (ring_fd < 0) {
+                p = {};
+                ring_fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
+            }
             if (ring_fd < 0 || p.sq_entries < 4 || p.cq_entries < p.sq_entries) {
                 cleanup_resources();
                 return false;
@@ -116,6 +143,10 @@ struct DirectFile::Impl {
                 cleanup_resources();
                 return false;
             }
+#if defined(IOSQE_FIXED_FILE)
+            fixed_read = probe->ops_len > (uint16_t) IORING_OP_READ_FIXED &&
+                         (probe->ops[IORING_OP_READ_FIXED].flags & IO_URING_OP_SUPPORTED) != 0;
+#endif
             sq_sz = p.sq_off.array + (size_t) p.sq_entries * sizeof(uint32_t);
             cq_sz = p.cq_off.cqes + (size_t) p.cq_entries * sizeof(struct io_uring_cqe);
             const bool single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
@@ -143,7 +174,16 @@ struct DirectFile::Impl {
             sq_head = reinterpret_cast<uint32_t*>(sb + p.sq_off.head);
             sq_tail = reinterpret_cast<uint32_t*>(sb + p.sq_off.tail);
             sq_mask = reinterpret_cast<uint32_t*>(sb + p.sq_off.ring_mask);
+            sq_flags = reinterpret_cast<uint32_t*>(sb + p.sq_off.flags);
             sq_array = reinterpret_cast<uint32_t*>(sb + p.sq_off.array);
+#ifdef IOSQE_FIXED_FILE
+            if (file_fd >= 0) {
+                int reg_fd = file_fd;
+                fixed_file = ::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_FILES, &reg_fd, 1) == 0;
+            }
+#else
+            (void) file_fd;
+#endif
             sqes = static_cast<struct io_uring_sqe*>(sqe_ptr);
             cq_head = reinterpret_cast<uint32_t*>(cb + p.cq_off.head);
             cq_tail = reinterpret_cast<uint32_t*>(cb + p.cq_off.tail);
@@ -168,11 +208,33 @@ struct DirectFile::Impl {
             struct io_uring_sqe& sqe = sqes[idx];
             std::memset(&sqe, 0, sizeof sqe);
             const Req& r = reqs[id];
+            const uint64_t off = r.offset + r.done;
+            const uint32_t len = r.length - r.done;
+            const uintptr_t addr = (uintptr_t) (static_cast<uint8_t*>(r.buffer) + r.done);
             sqe.opcode = IORING_OP_READ;
-            sqe.fd = fd;
-            sqe.off = r.offset + r.done;
-            sqe.addr = (uint64_t) reinterpret_cast<uintptr_t>(static_cast<uint8_t*>(r.buffer) + r.done);
-            sqe.len = r.length - r.done;
+#ifdef IOSQE_FIXED_FILE
+            if (fixed_file) {
+                sqe.flags = IOSQE_FIXED_FILE;
+                sqe.fd = 0;
+            } else
+#endif
+            {
+                sqe.fd = fd;
+            }
+            sqe.off = off;
+            sqe.addr = (uint64_t) addr;
+            sqe.len = len;
+#if defined(IOSQE_FIXED_FILE)
+            if (fixed_read) {
+                for (const FixedRegion& fr : fixed_regions) {
+                    if (addr >= fr.base && addr - fr.base <= fr.bytes && len <= fr.bytes - (addr - fr.base)) {
+                        sqe.opcode = IORING_OP_READ_FIXED;
+                        sqe.buf_index = fr.buf_index;
+                        break;
+                    }
+                }
+            }
+#endif
             sqe.user_data = (uint64_t) id;
             sq_array[idx] = idx;
             ++sq_tail_local;
@@ -180,26 +242,63 @@ struct DirectFile::Impl {
             ++inflight_io;
         }
 
-        void fail(uint32_t id) {
+#if defined(IOSQE_FIXED_FILE)
+        // Replaces any previous buffer registration. Each iovec is capped at 1 GiB (Linux's per-registered-buffer
+        // limit), so a larger slab is split into slices the fixed path selects between by address.
+        bool register_buffer(const void* base, size_t bytes) {
+            clear_registration();
+            if (!active || !fixed_read || base == nullptr || bytes == 0) return false;
+            const uintptr_t addr = (uintptr_t) base;
+            if ((addr % DirectFile::alignment()) != 0) return false;
+            bytes -= bytes % DirectFile::alignment();
+            if (bytes == 0) return false;
+            constexpr size_t kMaxChunk = 1ull << 30;
+            std::vector<iovec> iov;
+            std::vector<FixedRegion> regions;
+            for (size_t off = 0; off < bytes; off += kMaxChunk) {
+                const size_t chunk = std::min(kMaxChunk, bytes - off);
+                iov.push_back(iovec{const_cast<uint8_t*>(static_cast<const uint8_t*>(base) + off), chunk});
+                regions.push_back(FixedRegion{addr + off, chunk, (uint16_t) (iov.size() - 1)});
+                if (iov.size() > (size_t) IOV_MAX) return false;
+            }
+            if (::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_BUFFERS, iov.data(),
+                          (unsigned) iov.size()) != 0) {
+                fixed_regions.clear();
+                return false;   // ENOMEM/RLIMIT_MEMLOCK etc: ordinary IORING_OP_READ stays in use
+            }
+            fixed_regions = std::move(regions);
+            return true;
+        }
+
+        void clear_registration() {
+            if (!fixed_regions.empty()) {
+                if (active && ring_fd >= 0)
+                    (void) ::syscall(__NR_io_uring_register, ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+                fixed_regions.clear();
+            }
+        }
+#endif
+
+        void fail(uint32_t id, int err) {
             Req& req = reqs[id];
-            ready.push_back(Completion{req.tag, 0, false, (uint32_t) submit_error});
+            ready.push_back(Completion{req.tag, 0, false, (uint32_t) err});
             free_ids.push_back(id);
         }
 
         // No SQPOLL thread consumes this ring's SQ. When enter returns, we can withdraw
         // the unconsumed tail without cancelling or losing any previously submitted reads.
-        void withdraw_pending(bool closing = false) {
+        void withdraw_pending(bool closing = false, int err = 0) {
             const uint32_t head = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
             for (uint32_t at = head; at != sq_tail_local; ++at) {
                 const uint32_t idx = sq_array[at & *sq_mask];
-                if (!closing) fail((uint32_t) sqes[idx].user_data);
+                if (!closing) fail((uint32_t) sqes[idx].user_data, err);
                 --inflight_io;
             }
             sq_tail_local = head;
             sq_pending = 0;
             __atomic_store_n(sq_tail, head, __ATOMIC_RELEASE);
             if (!closing)
-                for (uint32_t id : overflow) fail(id);
+                for (uint32_t id : overflow) fail(id, err);
             overflow.clear();
         }
 
@@ -213,10 +312,15 @@ struct DirectFile::Impl {
                 if (sq_pending == 0) return;
                 if (r > 0 || e == EINTR) continue;
                 // Reap already-submitted reads on a busy ring. If there are none, waiting would
-                // deadlock, so report the outstanding requests as failures.
-                if ((e == EAGAIN || e == EBUSY) && inflight_io > sq_pending) return;
+                // deadlock, so report the outstanding requests as failures - but EAGAIN/EBUSY are
+                // transient ring states, so do not latch submit_error permanently for them.
+                if (e == EAGAIN || e == EBUSY) {
+                    if (inflight_io > sq_pending) return;
+                    withdraw_pending(/*closing=*/false, e);
+                    return;
+                }
                 submit_error = e;
-                withdraw_pending();
+                withdraw_pending(/*closing=*/false, e);
                 return;
             }
         }
@@ -243,7 +347,7 @@ struct DirectFile::Impl {
                 reqs.emplace_back();
             }
             reqs[id] = Req{p.offset, p.buffer, p.length, 0, p.tag};
-            if (submit_error != 0) fail(id);
+            if (submit_error != 0) fail(id, submit_error);
             else overflow.push_back(id);
         }
 
@@ -257,8 +361,15 @@ struct DirectFile::Impl {
         }
 
         void reap_cqes(bool no_buffering, bool closing) {
-            uint32_t head = *cq_head;
-            const uint32_t tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+            uint32_t head = __atomic_load_n(cq_head, __ATOMIC_ACQUIRE);
+            uint32_t tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+#if defined(IORING_SQ_TASKRUN) && defined(IORING_ENTER_GETEVENTS)
+            if (head == tail && coop_taskrun && sq_flags != nullptr &&
+                (__atomic_load_n(sq_flags, __ATOMIC_ACQUIRE) & IORING_SQ_TASKRUN) != 0) {
+                (void) ::syscall(__NR_io_uring_enter, ring_fd, 0, 0, IORING_ENTER_GETEVENTS, nullptr, 0);
+                tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+            }
+#endif
             const uint32_t mask = *cq_mask;
             while (head != tail) {
                 const struct io_uring_cqe& cqe = cqes[head & mask];
@@ -286,7 +397,7 @@ struct DirectFile::Impl {
                         ready.push_back(Completion{req.tag, req.done, true, 0});
                         free_ids.push_back(id);
                     } else if (submit_error != 0) {
-                        fail(id);
+                        fail(id, submit_error);
                     } else {
                         overflow.push_back(id);
                     }
@@ -315,13 +426,18 @@ struct DirectFile::Impl {
                 std::lock_guard<std::mutex> lk(wake_mu);
                 if (evfd >= 0) { ::close(evfd); evfd = -1; }
             }
+#if defined(IOSQE_FIXED_FILE)
+            fixed_regions.clear();
+            fixed_read = false;
+#endif
             if (sqe_ptr != MAP_FAILED) { ::munmap(sqe_ptr, sqe_sz); sqe_ptr = MAP_FAILED; }
             if (cq_ptr != MAP_FAILED && cq_ptr != sq_ptr) ::munmap(cq_ptr, cq_sz);
             cq_ptr = MAP_FAILED;
             if (sq_ptr != MAP_FAILED) { ::munmap(sq_ptr, sq_sz); sq_ptr = MAP_FAILED; }
             if (ring_fd >= 0) { ::close(ring_fd); ring_fd = -1; }
             sq_sz = cq_sz = sqe_sz = 0;
-            sq_head = sq_tail = sq_mask = sq_array = nullptr;
+            sq_head = sq_tail = sq_mask = sq_flags = sq_array = nullptr;
+            coop_taskrun = fixed_file = false;
             sqes = nullptr;
             cq_head = cq_tail = cq_mask = nullptr;
             cqes = nullptr;
@@ -574,7 +690,7 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
 #if defined(BASALT_HAS_IO_URING)
-    if (impl_->uring.init(512)) return true;
+    if (impl_->uring.init(512, impl_->fd)) return true;
 #endif
     // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
     const int n = workers == 0 ? 256 : workers;
@@ -606,6 +722,17 @@ void DirectFile::close() {
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
+
+bool DirectFile::register_buffer(const void* base, size_t bytes) {
+#if defined(BASALT_HAS_IO_URING) && defined(IOSQE_FIXED_FILE)
+    if (!impl_->uring.active) return false;
+    return impl_->uring.register_buffer(base, bytes);
+#else
+    (void) base;
+    (void) bytes;
+    return false;
+#endif
+}
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     const ReadRequest req{offset, buffer, length, tag};

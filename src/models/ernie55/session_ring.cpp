@@ -1,5 +1,6 @@
 // src/models/ernie55/session_ring.cpp - ERNIE-5.5-Flash session: the prompt expert ring and the split share layers.
 #include "models/ernie55/session_internal.hpp"
+#include "basalt/platform/cpu.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -203,6 +204,7 @@ void ErnieSession::ring_start(int moe_l) {
     ring_ok_[slot] = false;
     const int dev = dev_;
     ring_thr_[slot] = std::thread([this, moe_l, slot, dev] {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
         cudaSetDevice(dev);
         const double t0 = now_ms();
         ring_ok_[slot] = ring_copy(moe_l);

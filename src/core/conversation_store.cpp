@@ -1,3 +1,7 @@
+#ifdef __linux__
+#include <sched.h>
+#include <unistd.h>
+#endif
 // src/core/conversation_store.cpp - see include/basalt/core/conversation_store.hpp.
 //
 // Three kinds of file share one container (little-endian, every offset a multiple of 4096):
@@ -20,6 +24,7 @@
 #include "conversation_store_format.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
@@ -148,7 +153,10 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
     refreshed_at_ = now;
     gc_locked(kOrphanAge);
     evict_locked();
-    thread_ = std::thread([this] { writer(); });
+    thread_ = std::thread([this] {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
+        writer();
+    });
     return true;
 }
 

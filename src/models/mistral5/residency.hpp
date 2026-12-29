@@ -9,6 +9,8 @@
 #include <initializer_list>
 #include <string>
 #include <vector>
+#include <exception>
+#include <string>
 
 namespace basalt::models::mistral5 {
 

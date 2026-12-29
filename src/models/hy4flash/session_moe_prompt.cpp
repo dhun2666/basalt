@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_moe_prompt.cpp - Session prompt MoE: the fp4 and mmq paths, publishing and waiting for ids, read-ahead, expert groups and rows, and the joiner.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/platform/cpu.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -854,7 +855,10 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     // the rows land and the word is written on the joiner thread, while this thread queues the next layer's work: the
     // card goes on as soon as the CPU's and the second card's rows are in, not once the next launches are out
     if (use_joiner_ && pd.word && !pd.reading) {
-        if (!joiner_.joinable()) joiner_ = std::thread([this] { joiner_loop(); });
+        if (!joiner_.joinable()) joiner_ = std::thread([this] {
+            (void) basalt::platform::pin_current_thread_to_helper_cpus();
+            joiner_loop();
+        });
         {
             std::lock_guard<std::mutex> g(jm_);
             jwork_ = true;

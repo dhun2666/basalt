@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+_JSON_DUMPS = json.JSONEncoder(ensure_ascii=False).encode
 import math
 import os
 import re
@@ -214,9 +215,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def parse_request(self):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
+            self.protocol_version = "HTTP/1.0"
             self._new_request()
             if not super().parse_request():
                 return False
+            conn_hdr = (self.headers.get("Connection") or "").strip().lower()
+            if self.request_version == "HTTP/1.1" and conn_hdr == "keep-alive" and self.command == "GET" and self.path in ("/metrics", "/health"):
+                self.protocol_version = "HTTP/1.1"
+                self.close_connection = False
             host = self.headers.get("Host")
             if shared.api_key or host_allowed(host, shared.host_names, "*" in shared.allowed_hosts):
                 return True

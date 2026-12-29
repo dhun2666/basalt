@@ -6,6 +6,7 @@
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/clock.hpp"
 
 #include <cuda_bf16.h>
@@ -630,6 +631,7 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
     d->dev[0] = pair[0].dev;
     d->dev[1] = pair[1].dev;
     std::thread([d] {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
         for (int r = 0; r < 2; ++r) {
             const basalt::core::OnDevice on(d->dev[r]);
             d->e[r] = cudaDeviceSynchronize();

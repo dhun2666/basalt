@@ -3,6 +3,7 @@
 // functions the start calls) and the tier's placement (model::plan_tier) from the tier's own reserve. With gpu-mode tensor,
 // each card's share of plan_tp2's split (model_tp2.cpp) and the expert store's slots (tp_split_slots).
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/flash_policy.hpp"
 #include "models/mistral5/residency.hpp"
 #include "models/mistral5/routed_split.hpp"
 
@@ -57,7 +58,8 @@ struct Dense {
         for (const char* n : {"attn_qkv", "attn_out", "idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"}) add(b + n);
     }
     void moe(const std::string& b) {
-        for (const char* n : {"moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"})
+        if (b != "mtp." || pk.find(b + "moe_norm")) add(b + "moe_norm");
+        for (const char* n : {"moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"})
             add(b + n);
     }
 };
@@ -96,8 +98,9 @@ struct TensorDense {
         half(b + "attn_out");
         for (const char* n : {"idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"}) rep(b + n);
     }
-    void moe(const std::string& b) {
-        for (const char* n : {"moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down"}) rep(b + n);
+    void moe(const std::string& b, bool require_norm = true) {
+        if (require_norm || pk.find(b + "moe_norm") != nullptr) rep(b + "moe_norm");
+        for (const char* n : {"moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down"}) rep(b + n);
         for (const char* n : {"moe_lat_up", "shexp_up", "shexp_down"}) half(b + n);
     }
 };
@@ -109,23 +112,22 @@ constexpr uint64_t kTensorLinkBytes = 4ull << 20;
 void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
     const Geometry& g = pk.geo;
-    const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
+    const int64_t E = g.n_embd, V = g.n_vocab;
+    // Mirrors model_tp2::plan_tp2: a width unsupported by the 2-bit draft screen runs without the MTP draft.
+    const bool mtp = g.mtp_layers > 0 && req.spec >= 2 && basalt::kernels::mx_screen_supported((int) E);
     const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
     const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
-    const int64_t E = g.n_embd, V = g.n_vocab;
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
-    auto experts = pk.experts;
-    if (!mtp) experts.resize((size_t) g.n_moe);
-    const int layers = (int) experts.size();
+    // the store holds every layer of the pack, the drafter's included when MTP is active, in RAM and on the cards
+    const int layers = mtp ? (int) pk.experts.size() : g.n_moe;
     p.experts_total = (int64_t) layers * g.n_expert;
-    for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
+    for (int l = 0; l < layers && l < (int) pk.experts.size(); ++l)
+        p.experts_total_bytes += (uint64_t) g.n_expert * pk.experts[(size_t) l].blob_bytes;
     p.host.available = ask.host_available;
-    if (req.sessions > 1) {
-        p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
-    } else if (req.vision && !g.vision) {
+    if (req.vision && !g.vision) {
         p.why = "mistral5: --vision: the pack has no image encoder";
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full is not supported with mistral5";
@@ -170,11 +172,11 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     if (mtp) {
         for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"}) d.rep(std::string("mtp.") + k);
         d.sdsa("mtp.");
-        d.moe("mtp.");
+        d.moe("mtp.", /*require_norm=*/false);
         // the subset draft head split as draft_vocab_tp2 splits it: the spare rows and their ids on the second card
         std::vector<int32_t> ids;
         std::string path, note;
-        if (const std::string e = read_draft_ids((int) V, ids, path, note); !e.empty()) {
+        if (const std::string e = read_draft_ids((int) V, ids, path, note, (int) E); !e.empty()) {
             if (p.why.empty()) p.why = "mistral5: " + e;
         } else if (ids.empty()) {
             if (p.why.empty()) p.why = "mistral5: --gpu-mode tensor with MTP requires a subset draft vocabulary (omit --draft-vocab none)";
@@ -194,28 +196,33 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         return;
     }
     const int vr = verify_window_rows(req, drafts);
+    const int slots = std::max(1, req.sessions);
     // the head's 2-bit verify proxy, split as the head is
     const bool vhead = basalt::kernels::mx_vhead_supported((int) E, (int) (V / 2), vr);
     if (vhead) d.add(basalt::kernels::mx_vproxy_bytes((int) E, V / 2), basalt::kernels::mx_vproxy_bytes((int) E, V / 2));
 
-    // plan_tp2's sums: each card's KV cells and slot state, its logits and its window scratch
-    const uint64_t cells = cell_bytes(lg, kv, mtp) * (uint64_t) want + (4ull << 20);
+    // plan_tp2's sums: each card's KV cells and slot state per session, its logits and its shared window scratch
+    const uint64_t cells = cell_bytes(lg, kv, mtp) * (uint64_t) want * (uint64_t) slots + (uint64_t) slots * (4ull << 20);
     const uint64_t slot_fixed = tp_slot_bytes(lg, mtp, vr);
-    const uint64_t logits[2] = {(uint64_t) vr * (uint64_t) (V + V / 2) * 4, (uint64_t) vr * (uint64_t) (V / 2) * 4};
+    const uint64_t logits[2] = {(uint64_t) slots * (uint64_t) vr * (uint64_t) (V + V / 2) * 4,
+                                (uint64_t) slots * (uint64_t) vr * (uint64_t) (V / 2) * 4};
     const uint64_t scratch[2] = {batch_bytes(lg, 0, vr, want, true, true, false), batch_bytes(lg, 0, vr, want, false, true, false)};
-    const uint64_t vhead_scr = vhead ? (uint64_t) basalt::kernels::mx_vhead_scratch_bytes() : 0;
+    const uint64_t vhead_scr = slots * (vhead ? (uint64_t) basalt::kernels::mx_vhead_scratch_bytes() : 0);
     const int def_reserve = models::default_vram_reserve_mib(models::kMistral5Reserve, 2);
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def_reserve, 0);
     const uint64_t floor = (uint64_t) reserve.mib << 20;
 
-    // the expert store (TpExpertStore::open): every expert in RAM, each card's slots in what its sums leave
+    // the expert store (TpExpertStore::open): every expert in RAM for small models, or a read-only mapping for
+    // the 206.4 GiB Flash geometry; each card's slots in what its sums leave.
     uint64_t ram_total = 0, slot = 0;
-    for (const ExpertLayer& e : experts) {
-        ram_total += core::ram_padded(e.blob_bytes * (uint64_t) g.n_expert);
+    const bool file_backed = E > 4096;
+    for (int l = 0; l < layers && l < (int) pk.experts.size(); ++l) {
+        const ExpertLayer& e = pk.experts[(size_t) l];
+        if (!file_backed) ram_total += core::ram_padded(e.blob_bytes * (uint64_t) g.n_expert);
         slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
     }
     const uint64_t lendable =
-        (want > kDefaultContext &&
+        (slots == 1 && want > kDefaultContext &&
          automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram))
             ? cell_bytes(lg, kv, mtp) * (uint64_t) (want - kDefaultContext)
             : 0;
@@ -229,9 +236,9 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.total = ask.cards[(size_t) r].total;
         c.reserve = floor;
         c.weights = d.bytes[r];
-        c.kv = cells - lendable + slot_fixed;
-        c.kv_full = cells + slot_fixed;
-        c.kv_per_token = cell_bytes(lg, kv, mtp);
+        c.kv = cells - lendable + (uint64_t) slots * slot_fixed;
+        c.kv_full = cells + (uint64_t) slots * slot_fixed;
+        c.kv_per_token = cell_bytes(lg, kv, mtp) * (uint64_t) slots;
         c.workspace = logits[r] + scratch[r] + vhead_scr;
         c.runtime = kContextBytes + kTensorLinkBytes + (side - floor);
         const uint64_t at_open = c.free > c.weights + kContextBytes + kTensorLinkBytes ? c.free - c.weights - kContextBytes - kTensorLinkBytes : 0;
@@ -251,6 +258,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     }
     if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
     p.host.pinned += TpPromptPath::host_bytes(vr);
+    p.host.pinned += (uint64_t) slots * layers * vr * g.n_used * sizeof(int32_t);   // per-session routing readback
     platform::HostMemory hm;
     const bool have_hm = platform::host_available_memory(hm);
     const uint64_t pin = have_hm ? hm.pinnable : ask.host_available;
@@ -285,7 +293,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         held += c.experts;
     }
     p.host.experts = std::max<int64_t>(0, p.experts_total - held);
-    p.host.expert_bytes = ram_total;
+    p.host.expert_bytes = file_backed ? 0 : ram_total;
 }
 
 }  // namespace
@@ -393,8 +401,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.role = "main";
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
-    const program::VramReserve reserve =
-        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
+    const FlashPeerPolicy policy = resolve_flash_peer_policy(
+        g, req, layers, std::max(1, req.sessions), want, kv == KvFmt::Fp8, models::kMistral5Reserve.mib);
+    const program::VramReserve reserve = policy.reserve;
     c.reserve = (uint64_t) reserve.mib << 20;
 
     // plan(): the dense tensors packed into one 256-byte-aligned arena; the token embedding in mapped host memory
@@ -408,7 +417,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (mtp) {
         std::vector<int32_t> ids;
         std::string path, note;
-        if (const std::string e = read_draft_ids(g.n_vocab, ids, path, note); !e.empty()) {
+        if (const std::string e = read_draft_ids(g.n_vocab, ids, path, note, (int) g.n_embd); !e.empty()) {
             p.why = "mistral5: " + e;
         } else {
             w_bytes += draft_head_bytes(g, ids.size());
@@ -478,6 +487,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
+    peers.block_limit = policy.peer_ceiling;
+    if (mtp && layers == g.n_moe + 1) peers.peer_layers = g.n_moe;
     peers.rooms = ask.cards;
     core::PeerExperts::set_capacity((sz.batch_rows ? sz.batch_rows : sz.verify_rows) * g.n_used);   // a second card takes a whole window's pairs in one launch
     peers.keep = core::PeerExperts::device_overhead_bytes(g.n_latent, g.n_ff_exp) + kContextBytes;

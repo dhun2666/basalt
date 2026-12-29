@@ -22,7 +22,7 @@ constexpr int kRows = 16;            ///< rows of a decode window
 constexpr int kBatchCap = 128;       ///< rows of a batch window (every running slot's window side by side) at most
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
-constexpr int kSdsaMaxHeads = 16;    ///< its query heads
+constexpr int kSdsaMaxHeads = 32;    ///< its query heads (16 Nano, 32 Flash)
 constexpr int kIdxDim = 128;         ///< the indexer's head width
 constexpr int kIdxTopkMergeFan = 8;  ///< candidate lists merged per block before the row's final select
 constexpr int kIdxMaxHeads = 8;      ///< its heads at most
@@ -65,6 +65,16 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// Splits routed expert choices `ids` [n] by `peer_mask` [n_expert]: pairs on the peer get -1 in `main_ids` and `e` in
+/// `peer_ids`; pairs on the main card get `e` in `main_ids` and -1 in `peer_ids`.
+void split_expert_ids(const int32_t* ids, const uint8_t* peer_mask, int32_t* main_ids, int32_t* peer_ids, int64_t n,
+                      void* stream);
+/// out[r] = sum_{j: ids[r * k + j] >= 0} w[r][j] * e[r * k + j]: a peer card's weighted partial latent sum (FP32).
+void latent_reduce_masked(const float* e, const int32_t* ids, const float* w, int rows, int k, int width, float* out,
+                          void* stream);
+/// out[r] = rms(peer_sum[r] + sum_{j: main_ids[r * k + j] >= 0} w[r][j] * e[r * k + j]) * norm.
+void latent_combine_peer(const float* e, const int32_t* main_ids, const float* w, const float* peer_sum, int rows, int k,
+                         int width, const float* norm, float eps, float* out, void* stream);
 /// Split the prompt router input in one pass. The first n values are hi = bf16(x),
 /// the next n are bf16(x - hi) for the correction product.
 void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream);
@@ -181,6 +191,7 @@ struct GdpShape {
     int64_t history_floats(int rows) const { return (int64_t) tiles(rows) * (conv - 1) * conv_cols(); }
     int heads = 24, n = 3;    ///< heads, Householder steps a token
     int conv = 4;             ///< the causal convolution's taps
+    float decay_lower_bound = -1e30f;   ///< lower clamp on log-decay exponent (-20.0 for Flash)
     int q_cols() const { return heads * kGdpK; }
     int k_cols() const { return heads * n * kGdpK; }
     int v_cols() const { return heads * n * kGdpV; }

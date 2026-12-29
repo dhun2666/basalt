@@ -1,5 +1,10 @@
+#ifdef __linux__
+#include <sched.h>
+#include <unistd.h>
+#endif
 // src/models/mistral5/peer_direct.cpp - see peer_direct.hpp.
 #include "models/mistral5/peer_direct.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "models/mistral5/peer_graph_cache.hpp"
 
 #include "basalt/core/card_link.hpp"
@@ -322,6 +327,7 @@ struct PeerDirect::Impl {
 
     // Spins for a while after a request (the next window is a few ms away), then sleeps.
     void run() {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
         auto last = std::chrono::steady_clock::now();
         for (;;) {
             if (const int r = req.load(std::memory_order_acquire)) {
@@ -336,7 +342,7 @@ struct PeerDirect::Impl {
                 continue;
             }
             if (quit.load()) return;
-            if (std::chrono::steady_clock::now() - last < std::chrono::milliseconds(20)) {
+            if (std::chrono::steady_clock::now() - last < std::chrono::milliseconds(150)) {
                 basalt::platform::cpu_relax();
                 continue;
             }

@@ -195,11 +195,41 @@ void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
 }
 
-void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {
+void PromptPath::experts(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st,
+                         bool lat_ready) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
     if (!lat_ready) quantize_latent(lat, rows, st);
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
+    if (layer_peer_n_[(size_t) l]) {
+        PeerExec& pe = peer_exec_[(size_t) m_.tier()->peer_card_index(l)];
+        const int main = m_.device(), k = g.n_used, width = g.n_latent;
+        const auto check = [](cudaError_t e) {
+            if (e != cudaSuccess) throw std::runtime_error(std::string("prompt peer: ") + cudaGetErrorString(e));
+        };
+        split_expert_ids(ids, peer_mask_ + (size_t) l * NE, main_ids_, peer_ids_main_, (int64_t) rows * k, st);
+        ids = main_ids_;
+        check(cudaEventRecord(pe.in_ev, st));
+        const core::OnDevice on(pe.dev);
+        check(cudaStreamWaitEvent(pe.st, pe.in_ev, 0));
+        const auto* codes = reinterpret_cast<const uint8_t*>(route_act_);
+        const auto* scales = codes + (size_t) rows * width;
+        for (int r = 0; r < rows; r += pe.tile) {
+            const int n = std::min(pe.tile, rows - r);
+            const size_t bytes = (size_t) n * width, pairs = (size_t) n * k;
+            check(cudaMemcpyPeerAsync(pe.xq_lat, pe.dev, codes + (size_t) r * width, main, bytes, pe.st));
+            check(cudaMemcpyPeerAsync(static_cast<uint8_t*>(pe.xq_lat) + bytes, pe.dev, scales + (size_t) r * (width / 32),
+                                      main, bytes / 32, pe.st));
+            check(cudaMemcpyPeerAsync(pe.ids, pe.dev, peer_ids_main_ + (size_t) r * k, main, pairs * sizeof(int32_t), pe.st));
+            check(cudaMemcpyPeerAsync(pe.rw, pe.dev, rw + (size_t) r * k, main, pairs * sizeof(float), pe.st));
+            expert_products(g, pe.eb, reinterpret_cast<const unsigned long long*>(pe.up_ptrs + (size_t) l * NE),
+                            reinterpret_cast<const unsigned long long*>(pe.dn_ptrs + (size_t) l * NE), pe.xq_lat, n,
+                            pe.ids, n, pairs, pe.ex_rows, pe.st);
+            latent_reduce_masked(pe.ex_rows, pe.ids, pe.rw, n, k, width, pe.sum, pe.st);
+            check(cudaMemcpyPeerAsync(peer_sum_main_ + (size_t) r * width, main, pe.sum, pe.dev, bytes * sizeof(float), pe.st));
+        }
+        check(cudaEventRecord(pe.out_ev, pe.st));
+    }
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
@@ -215,6 +245,17 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
             if (!issue(l + 1, rows, st, err)) throw std::runtime_error(err);
         }
     }
+}
+
+void PromptPath::combine(int l, const float* out, const float* rw, int rows, const float* norm, float* dst, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    if (!layer_peer_n_[(size_t) l]) {
+        latent_combine(out, rw, rows, g.n_used, g.n_latent, norm, g.rms_eps, dst, st);
+        return;
+    }
+    const auto& pe = peer_exec_[(size_t) m_.tier()->peer_card_index(l)];
+    if (cudaStreamWaitEvent(st, pe.out_ev, 0) != cudaSuccess) throw std::runtime_error("prompt peer join failed");
+    latent_combine_peer(out, main_ids_, rw, peer_sum_main_, rows, g.n_used, g.n_latent, norm, g.rms_eps, dst, st);
 }
 
 bool PromptPath::prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,

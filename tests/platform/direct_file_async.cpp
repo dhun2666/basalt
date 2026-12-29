@@ -375,7 +375,9 @@ static void test_wait_bounds_and_wakes(unsigned max) {
     Completion buf[slots];
     std::vector<bool> seen(pages, false), seen_end(past_end, false);
     unsigned real = 0, ended = 0, woken = 0, empty = 0;
-    while (real < pages || ended < past_end || woken < wakes) {
+    // A wake only has to make wait return: the backend may coalesce several pending wake() writes into one
+    // WAKE_TAG completion, so wait until at least one wake arrives rather than counting one per write.
+    while (real < pages || ended < past_end || woken == 0) {
         for (unsigned i = 0; i < slots; ++i) buf[i] = Completion{};
         const int n = f.wait(buf, (int) max, 5000);
         check(n >= 0 && n <= (int) max, "wait returned more completions than max");
@@ -400,10 +402,16 @@ static void test_wait_bounds_and_wakes(unsigned max) {
             check(fx.at(buf[i].tag)[0] == 'y' && fx.at(buf[i].tag)[page - 1] == 'y', "read data mismatch");
         }
     }
-    check(woken == wakes, "a wake was lost or an internal nudge reached the caller");
+    // Drain any additional coalesced/non-coalesced wake completions; nothing else may be left behind.
+    for (;;) {
+        Completion extra{};
+        if (f.wait(&extra, 1, 0) == 0) break;
+        check(extra.tag == DirectFile::WAKE_TAG && extra.ok && extra.bytes == 0,
+              "extra completion after every one was returned");
+        ++woken;
+    }
+    check(woken >= 1 && woken <= wakes, "a wake was lost or an internal nudge reached the caller");
     check(ended == past_end, "a read past the end of the file did not complete exactly once");
-    Completion extra;
-    check(f.wait(&extra, 1, 0) == 0, "extra completion after every one was returned");
     f.close();
 }
 
@@ -471,6 +479,122 @@ static void test_submit_batch_and_overflow() {
     f.close();
 }
 
+/// A registered buffer exercises IORING_OP_READ_FIXED for reads wholly inside one registered slice; an
+/// unregistered buffer falls back to the ordinary read path. Both must return the same bytes.
+static void test_registered_fixed_reads() {
+    using basalt::platform::ReadRequest;
+    const uint32_t page = DirectFile::alignment();
+    constexpr unsigned pages = 16;
+    Fixture fx(pages, 0);
+    {
+        std::ofstream out(fx.name, std::ios::binary | std::ios::trunc);
+        for (unsigned i = 0; i < pages; ++i) {
+            const std::string chunk(page, (char) ('a' + i));
+            out.write(chunk.data(), (std::streamsize) chunk.size());
+        }
+        check((bool) out, "cannot write fixed-buffer fixture");
+    }
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(fx.name, error, 1), error, "open for fixed buffer");
+    if (!f.register_buffer(fx.memory, (size_t) pages * page)) {
+        std::cout << "direct_file_async: register_buffer unavailable here; fixed read test skipped\n";
+        f.close();
+        return;
+    }
+    std::memset(fx.memory, 0, (size_t) pages * page);
+    std::vector<ReadRequest> reqs(pages);
+    for (unsigned i = 0; i < pages; ++i)
+        reqs[i] = ReadRequest{(uint64_t) (pages - 1 - i) * page, fx.at(i), page, 700 + i};
+    check(f.submit_batch(reqs.data(), reqs.size(), error) == pages, "submit_batch on registered buffer failed");
+    std::vector<bool> seen(pages, false);
+    unsigned got = 0;
+    while (got < pages) {
+        Completion batch[8];
+        const int n = f.wait(batch, 8, 5000);
+        check(n > 0, "fixed-buffer completion timeout");
+        for (int i = 0; i < n; ++i) {
+            const Completion& c = batch[i];
+            check(c.tag >= 700 && c.tag < 700 + pages && !seen[c.tag - 700],
+                  "fixed-buffer wrong or repeated completion");
+            seen[c.tag - 700] = true;
+            ++got;
+            check(c.ok && c.bytes == page, "fixed-buffer read failed");
+            const char want = (char) ('a' + (pages - 1 - (c.tag - 700)));
+            check(fx.at(c.tag - 700)[0] == want && fx.at(c.tag - 700)[page - 1] == want,
+                  "fixed-buffer data mismatch");
+        }
+    }
+    // A second, unregistered buffer is outside every registered slice: the ordinary read path serves it.
+    void* other = DirectFile::alloc_aligned(page);
+    check(other != nullptr, "unregistered fallback buffer allocation");
+    std::memset(other, 0, page);
+    call_ok(f.submit(0, other, page, 900, error), error, "submit on unregistered buffer");
+    Completion c;
+    check(f.wait(&c, 1, 5000) == 1 && c.tag == 900 && c.ok && c.bytes == page &&
+              static_cast<char*>(other)[0] == 'a' && static_cast<char*>(other)[page - 1] == 'a',
+          "unregistered-buffer read beside a registration failed");
+    DirectFile::free_aligned(other);
+    f.close();
+    std::cout << "direct_file_async: passed registered fixed-buffer reads\n";
+}
+
+/// The ring is initialized on the opening thread and driven from another thread: io_uring_enter from the worker
+/// must be accepted (COOP_TASKRUN|TASKRUN_FLAG does not bind the ring to one issuer, so -EEXIST cannot occur),
+/// including with a buffer registered by the opening thread.
+static void test_cross_thread_ring() {
+    const uint32_t page = DirectFile::alignment();
+    constexpr unsigned pages = 8;
+    Fixture fx(pages, 0);
+    {
+        std::ofstream out(fx.name, std::ios::binary | std::ios::trunc);
+        for (unsigned i = 0; i < pages; ++i) {
+            const std::string chunk(page, (char) ('A' + i));
+            out.write(chunk.data(), (std::streamsize) chunk.size());
+        }
+        check((bool) out, "cannot write cross-thread fixture");
+    }
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(fx.name, error, 1), error, "open before cross-thread worker");
+    const bool registered = f.register_buffer(fx.memory, (size_t) pages * page);
+    std::atomic<bool> ok{false};
+    std::string worker_error;
+    std::thread worker([&] {
+        try {
+            std::string werr;
+            std::memset(fx.memory, 0, (size_t) pages * page);
+            for (unsigned i = 0; i < pages; ++i)
+                call_ok(f.submit((uint64_t) (pages - 1 - i) * page, fx.at(i), page, 1100 + i, werr), werr,
+                        "cross-thread submit");
+            std::vector<bool> seen(pages, false);
+            unsigned got = 0;
+            while (got < pages) {
+                Completion batch[4];
+                const int n = f.wait(batch, 4, 5000);
+                check(n > 0, "cross-thread completion timeout");
+                for (int i = 0; i < n; ++i) {
+                    const Completion& c = batch[i];
+                    check(c.tag >= 1100 && c.tag < 1100 + pages && !seen[c.tag - 1100] && c.ok &&
+                              c.bytes == page,
+                          "cross-thread completion wrong or failed");
+                    seen[c.tag - 1100] = true;
+                    ++got;
+                    const char want = (char) ('A' + (pages - 1 - (c.tag - 1100)));
+                    check(fx.at(c.tag - 1100)[0] == want && fx.at(c.tag - 1100)[page - 1] == want,
+                          "cross-thread data mismatch");
+                }
+            }
+            ok.store(true, std::memory_order_release);
+        } catch (const std::exception& e) {
+            worker_error = e.what();
+        }
+    });
+    worker.join();
+    check(ok.load(), worker_error.empty() ? "cross-thread ring test failed" : worker_error.c_str());
+    f.close();
+    std::cout << "direct_file_async: passed cross-thread ring" << (registered ? " + fixed reads" : "") << '\n';
+}
 /// Large reads are handed out although small ones submitted after them keep completing.
 static void test_large_reads_beside_small_ones() {
     using basalt::platform::ReadRequest;
@@ -718,6 +842,8 @@ int main() {
         const unsigned maxes[] = {1u, 2u, 3u, 7u, 17u};   // one slot and a batch across the boundary
         for (unsigned max : maxes) test_wait_bounds_and_wakes(max);
         test_submit_batch_and_overflow();
+        test_registered_fixed_reads();
+        test_cross_thread_ring();
         test_large_reads_beside_small_ones();
 #if defined(__linux__)
         test_deep_batch_without_descriptors();

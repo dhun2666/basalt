@@ -1,5 +1,6 @@
 // src/models/ernie55/session_moe.cpp - ERNIE-5.5-Flash session: the expert matmuls, the decode MoE with its readers and joiner, and the row staging.
 #include "models/ernie55/session_internal.hpp"
+#include "basalt/platform/cpu.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -697,7 +698,10 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
     // the rows land and the word is written on the joiner thread while this one queues the next layer's work; a
     // layer with experts still being read from the file is joined here, once the next layer's graphs are out
     if (use_joiner_ && pend_.word && !pend_.reading) {
-        if (!joiner_.joinable()) joiner_ = std::thread([this] { joiner_loop(); });
+        if (!joiner_.joinable()) joiner_ = std::thread([this] {
+            (void) basalt::platform::pin_current_thread_to_helper_cpus();
+            joiner_loop();
+        });
         {
             std::lock_guard<std::mutex> g(jm_);
             jwork_ = true;

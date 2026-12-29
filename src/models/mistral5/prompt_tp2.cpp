@@ -60,7 +60,8 @@ bool TpPromptPath::init(std::string& err) {
         err = !ok0 ? e0 : e1;
         return false;
     }
-    m_.tp_worker().run_pair([&] { warm_rank_pf(m_, tp_->rk[0], 0); }, [&] { warm_rank_pf(m_, tp_->rk[1], 1); });
+    if (m_.local_geo().n_embd <= 4096)
+        m_.tp_worker().run_pair([&] { warm_rank_pf(m_, tp_->rk[0], 0); }, [&] { warm_rank_pf(m_, tp_->rk[1], 1); });
     if (cudaHostAlloc((void**) &tp_->io_h, (size_t) (2 * kMaxChunk + kMaxPass * 2 * m_.verify_rows()) * 4, cudaHostAllocPortable) !=
         cudaSuccess) {
         tp_->io_h = nullptr;
@@ -135,14 +136,20 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
     }
 
     // Wait for any prior pass's async MTP bridge copies before overwriting tp_->mtp_io_h.
-    m_.tp_worker().run_pair([&] { cudaEventSynchronize(tp_->rk[0].mtp_staged); },
-                            [&] { cudaEventSynchronize(tp_->rk[1].mtp_staged); });
+    auto wait_stage = [&](cudaEvent_t ev0, cudaEvent_t ev1) {
+        cudaError_t a = cudaSuccess, b = cudaSuccess;
+        m_.tp_worker().run_pair([&] { a = cudaEventSynchronize(ev0); }, [&] { b = cudaEventSynchronize(ev1); });
+        if (a == cudaSuccess && b == cudaSuccess) return true;
+        m_.tp_recover_or_exit(2000);
+        err = std::string("tensor-mode prompt staging wait: ") + cudaGetErrorString(a != cudaSuccess ? a : b);
+        return false;
+    };
+    if (m_.mtp(0) && !wait_stage(tp_->rk[0].mtp_staged, tp_->rk[1].mtp_staged)) return false;
     // Stage all chunks of this pass into both ranks' pass_io & streams before parallel block execution.
     for (int s = 0; s < S; ++s) {
         const int nr = n_of(s);
         const int64_t p0 = at(s);
-        m_.tp_worker().run_pair([&] { cudaEventSynchronize(tp_->rk[0].staged); },
-                                [&] { cudaEventSynchronize(tp_->rk[1].staged); });
+        if (!wait_stage(tp_->rk[0].staged, tp_->rk[1].staged)) return false;
         for (int i = 0; i < nr; ++i) {
             tp_->io_h[i] = tokens[(size_t) s * R + i];
             tp_->io_h[kMaxChunk + i] = (int32_t) (p0 + i);
@@ -150,14 +157,18 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
         int32_t* b_io = tp_->mtp_io_h + (size_t) s * 2 * vr;
         b_io[0] = tokens[(size_t) s * R];
         b_io[vr] = (int32_t) (p0 - 1);
+        cudaError_t staged[2] = {cudaSuccess, cudaSuccess};
         auto stage_rank = [&](int r) {
             TpRankPf& p = tp_->rk[r];
             const cudaStream_t st = m_.stream(r);
             p.w.streams = static_cast<float*>(p.pass_streams[(size_t) s]);
             p.w.io = p.pass_io[(size_t) s];
-            cudaMemcpyAsync(p.w.io, tp_->io_h, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
-            cudaMemcpyAsync(p.w.io + p.w.R, tp_->io_h + kMaxChunk, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
-            cudaEventRecord(p.staged, st);
+            cudaError_t& ce = staged[r];
+            ce = cudaMemcpyAsync(p.w.io, tp_->io_h, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
+            if (ce == cudaSuccess)
+                ce = cudaMemcpyAsync(p.w.io + p.w.R, tp_->io_h + kMaxChunk, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
+            if (ce == cudaSuccess) ce = cudaEventRecord(p.staged, st);
+            if (ce != cudaSuccess) return;
             if (sp)
                 embed_streams(m_.embedding(), p.w.io + sp_plans[(size_t) s].row0(r), sp_plans[(size_t) s].own_rows(r), E,
                               p.w.streams, st);
@@ -165,6 +176,11 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                 embed_streams(m_.embedding(), p.w.io, nr, E, p.w.streams, st);
         };
         m_.tp_worker().run_pair([&] { stage_rank(0); }, [&] { stage_rank(1); });
+        if (staged[0] != cudaSuccess || staged[1] != cudaSuccess) {
+            m_.tp_recover_or_exit(2000);
+            err = std::string("tensor-mode prompt staging: ") + cudaGetErrorString(staged[0] != cudaSuccess ? staged[0] : staged[1]);
+            return false;
+        }
     }
 
     auto run_rank = [&](int rank, const std::function<bool()>& sync_stop, std::string& er) -> bool {
@@ -246,9 +262,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     }
                     if (can_preroute_next) {
                         const BlockWeights& nb = blocks[(size_t) next_bi];
-                        bk::RouterArgs ra;
-                        ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = g.routed_scale,
-                        ra.gate = bk::RouterGate::Sigmoid;
+                        const auto ra = g.router_args();
                         route_pf(g, p, w.xr + (size_t) r0 * E, sn, nb.moe.router.w, nb.moe.bias, ra, nb.moe.lat_down.w,
                                  w.rlog + (size_t) r0 * NE, w.ids + (size_t) r0 * k, w.rw + (size_t) r0 * k,
                                  w.lat + (size_t) r0 * LT, st, p.xb + (size_t) r0 * E);
@@ -308,9 +322,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     if (!routed_already) {
                         const bool did_rd = read_only({{b.moe.read, b.moe.norm, w.xr, nullptr, nullptr, p.xb}, nullptr},
                                                       {{b.attn.read, b.attn_norm, w.xa, nullptr, nullptr, nullptr}, nullptr}, 2);
-                        bk::RouterArgs ra;
-                        ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = g.routed_scale,
-                        ra.gate = bk::RouterGate::Sigmoid;
+                        const auto ra = g.router_args();
                         route_pf(g, p, w.xr, nr, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw,
                                  w.lat, st, did_rd ? p.xb : nullptr);
                         split_peer_ids(w.ids, p.pf_mask + (size_t) l * NE, p.ids_skip, p.ids_mine, nr * k, st);
@@ -528,7 +540,10 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     cudaMemcpyAsync(ds.w.hn, rh_last, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);
                     if (!sess.mtp_history_tp2(rank, dw, 1, tp_->mtp_io_h + (size_t) s * 2 * vr, ds.w.hn, er))
                         return false;
-                    cudaEventRecord(p.mtp_staged, st);
+                    if (cudaEventRecord(p.mtp_staged, st) != cudaSuccess) {
+                        er = "cannot record the tensor-mode MTP staging event";
+                        return false;
+                    }
                 }
                 if (nr > 1) {
                     // Slice by p.sl_cap (<= 2048 in SP mode) so w.xr/w.xa/p.xb stay in bounds and hot in L2.

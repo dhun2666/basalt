@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(1024) step_pf_v4_kernel(const PfStepArgs a) {
 // Fallback scalar kernel for widths not divisible by 128 or when out_q is requested.
 template <PfUpdateKind kUpd>
 __global__ void __launch_bounds__(1024) step_pf_rows_kernel(const PfStepArgs a) {
-    constexpr int kSp = 8, kSt = 128, kP = 4;
+    constexpr int kSp = 8, kSt = 128, kP = 6;   // 6144 columns: covers 5632
     __shared__ float s_wr[kStreams];
     __shared__ float s_ret[kStreams];
     __shared__ float s_f[2][kStreams];
@@ -376,7 +376,7 @@ void stream_step_pf(float* streams, const float* update, const float* update2, c
                     float max_forget, const PfStreamRead* reads, int n_reads, float eps, int rows, int width,
                     void* stream) {
     if (rows <= 0) return;
-    if (width % (8 * 32) != 0 || width > 4096 || n_reads < 0 || n_reads > 2 || (write && !update))
+    if (width % (8 * 32) != 0 || width > 6144 || n_reads < 0 || n_reads > 2 || (write && !update))
         basalt::throw_runtime("mistral5 stream_step_pf: invalid arguments");
     const PfStepArgs a = make_pf_args(streams, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, update, update2,
                                       write, retain, max_forget, reads, n_reads, eps, rows, width);
@@ -389,7 +389,7 @@ void stream_step_fp8_halves_pf(float* streams, const uint8_t* lo_codes, const ui
                                const float* retain, float max_forget, const PfStreamRead* reads, int n_reads, float eps,
                                int rows, int width, void* stream) {
     if (rows <= 0) return;
-    if (width % (8 * 32) != 0 || width > 4096 || n_reads < 0 || n_reads > 2 || !write || !lo_codes || !lo_scales ||
+    if (width % (8 * 32) != 0 || width > 6144 || n_reads < 0 || n_reads > 2 || !write || !lo_codes || !lo_scales ||
         !hi_codes || !hi_scales)
         basalt::throw_runtime("mistral5 stream_step_fp8_halves_pf: invalid arguments");
     const PfStepArgs a = make_pf_args(streams, lo_codes, lo_scales, hi_codes, hi_scales, nullptr, nullptr, nullptr,
@@ -401,7 +401,7 @@ void stream_step_bf16_halves_pf(float* streams, const uint16_t* u_lo, const uint
                                 const float* retain, float max_forget, const PfStreamRead* reads, int n_reads,
                                 float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    if (width % (8 * 32) != 0 || width > 4096 || n_reads < 0 || n_reads > 2 || !write || !u_lo || !u_hi)
+    if (width % (8 * 32) != 0 || width > 6144 || n_reads < 0 || n_reads > 2 || !write || !u_lo || !u_hi)
         basalt::throw_runtime("mistral5 stream_step_bf16_halves_pf: invalid arguments");
     const PfStepArgs a = make_pf_args(streams, nullptr, nullptr, nullptr, nullptr, u_lo, u_hi, nullptr, nullptr, write,
                                       retain, max_forget, reads, n_reads, eps, rows, width);
@@ -412,7 +412,7 @@ void stream_step_sp_pf(float* streams, const float* update, const float* update2
                        const uint8_t* peer_scales, const float* write, const float* retain, float max_forget,
                        const PfStreamRead* reads, int n_reads, float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    if (width % (8 * 32) != 0 || width > 4096 || n_reads < 0 || n_reads > 2 ||
+    if (width % (8 * 32) != 0 || width > 6144 || n_reads < 0 || n_reads > 2 ||
         (write && (!update || !retain || !peer_codes || !peer_scales)))
         basalt::throw_runtime("mistral5 stream_step_sp_pf: invalid arguments");
     const PfStepArgs a = make_pf_args(streams, peer_codes, peer_scales, nullptr, nullptr, nullptr, nullptr, update,

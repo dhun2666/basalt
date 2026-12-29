@@ -152,6 +152,19 @@ int SessionRuntime::init_after_input() {
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);
     basalt::core::progress_at("idle");
+#ifdef __linux__
+    {
+        const auto topo = basalt::platform::detect_cpu_topology(true);
+        if (topo.host_core >= 0) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(topo.host_core, &set);
+            if (sched_setaffinity(0, sizeof set, &set) == 0) {
+                basalt::log::info("basalt serve", "pinned serving host thread exclusively to physical core %d (after helper spawns)", topo.host_core);
+            }
+        }
+    }
+#endif
     return 0;
 }
 
@@ -226,6 +239,9 @@ void SessionRuntime::sleep_command(bool down, std::string& e, std::string& reply
 
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
                 basalt::model::Started& started) {
+    // Capture the initial allowed CPU set before init_after_input pins the serving thread to the host core: helper
+    // threads spawned later from that pinned thread must still know the CPUs the process started with.
+    basalt::platform::capture_initial_affinity();
     basalt::core::progress_at("starting the session");
     std::string err;
     SessionRuntime runtime(o, file, err, started);

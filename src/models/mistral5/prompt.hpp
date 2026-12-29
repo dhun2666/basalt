@@ -70,6 +70,9 @@ public:
     static_assert(kMaxChunk == kRoutedRows, "a routed read's host room is sized for a whole chunk");
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    static constexpr int kPassChunks = 3;     // the chunks of a pass at most: a stop waits for the pass in hand
+    static constexpr int kPeerTileMax = 4096; // max rows per tile executed on a peer GPU during zero-copy peer prefill
+    static constexpr int kPeerTileMin = 512;
     static constexpr uint64_t kStageRoom = 32ull << 20;   // beside the staging's own bytes: its zeroed page and the allocation's granule
     static constexpr uint64_t kMargin = 256ull << 20;     // beside the path's own bytes: the products' launch scratch
 
@@ -83,6 +86,10 @@ public:
     static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
     static uint64_t reserve_bytes(const Geometry& g, int64_t context);
+    /// The device bytes a peer GPU needs to run routed-expert prefill in place for `tile_rows` rows.
+    static uint64_t peer_work_bytes(const Geometry& g, int tile_rows);
+    /// The peer VRAM headroom reserved at load time for zero-copy peer prefill + PeerDirect decode buffers.
+    static uint64_t peer_reserve_bytes(const Geometry& g);
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
@@ -125,6 +132,8 @@ public:
     /// A nested loan restores only the arena mapped when that specific operation began.
     bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1, bool defer_peer = false);
     bool began() const { return began_; }
+    /// Crossover row count from decode windows to PromptPath, scaled from actual off-card expert bytes copied per pass.
+    int chunk_from_rows() const;
     /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection. A routed read
     /// has its choices and activations back on the host before its experts run, so none of them run beside the mixer.
     bool own_scan_bufs() const { return own_scan_bufs_ && inp_alias_ && !routed_; }
@@ -163,7 +172,9 @@ public:
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes (skipped when `lat_ready` is true) and run MoE
     /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
     /// is free for the next layer using that bank.
-    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
+    void experts(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st,
+                 bool lat_ready = false);
+    void combine(int l, const float* out, const float* rw, int rows, const float* norm, float* dst, cudaStream_t st);
     /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
     void cpu_merge(float* out, cudaStream_t st);
     // A routed read: at most a chunk of rows, every expert off the card in RAM, no second card. Copying in all of them costs the
@@ -289,7 +300,6 @@ private:
     bool file_on_ = false;                           // the open staging has such experts and the ring to read them through
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
-    static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
     float* tail_streams_ = nullptr;     // the short last chunk's streams [tail_rows_][kStreams][E] and its rows [2][rows_]
@@ -317,6 +327,36 @@ private:
     size_t gdp_tc_bytes_ = 0;
     uint64_t gdp_tc_calls_ = 0, gdp_tc_fallbacks_ = 0;
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+    // Zero-copy peer-GPU prefill: each P2P-reachable peer card executes its own resident experts in place in row tiles
+    // and returns per-token weighted FP32 partial sums [rows][n_latent], avoiding copying peer expert weights over PCIe.
+    struct PeerExec {
+        int dev = -1;
+        cudaStream_t st = nullptr;        // on dev
+        cudaEvent_t in_ev = nullptr;      // on main card: xq_lat, peer_ids_main, rw ready
+        cudaEvent_t out_ev = nullptr;     // on dev: peer_sum_main copied back
+        int tile = 0;                     // open tile rows (0 = disabled for this pass)
+        std::vector<void*> bufs;          // device allocations on dev
+        ExpertBufs eb;
+        void* xq_lat = nullptr;           // MXFP8 planes [tile][n_latent]
+        int32_t* ids = nullptr;           // [tile * k]
+        float* rw = nullptr;              // [tile * k]
+        float* ex_rows = nullptr;         // [tile * k][n_latent]
+        float* sum = nullptr;             // [tile][n_latent]
+        const void** up_ptrs = nullptr;   // [n_moe][n_expert] on dev
+        const void** dn_ptrs = nullptr;   // [n_moe][n_expert] on dev
+    };
+    mutable int cached_chunk_from_ = 320;
+    std::vector<PeerExec> peer_exec_;
+    std::vector<char> peer_on_;           // [card] zero-copy peer prefill open for this begin()
+    std::vector<int> layer_peer_n_;       // [n_moe] count of peer experts executed on peer card
+    uint8_t* peer_mask_ = nullptr;        // [n_moe][n_expert] on main card (1 = peer computes)
+    int32_t* main_ids_ = nullptr;         // [rows_ * k] on main card
+    int32_t* peer_ids_main_ = nullptr;    // [rows_ * k] on main card
+    float* peer_sum_main_ = nullptr;      // [rows_][n_latent] on main card
+    bool any_peer_on() const;
+    void open_peer_exec(int want_rows);
+    void free_peer_exec();
+    cudaError_t sync_peer_exec();
     // ---- a routed read (routed_pays())
     /// Why no read of this start can be a routed one; null when one can.
     const char* routed_unfit() const;

@@ -6,6 +6,7 @@
 
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/platform/cpu.hpp"
 
 #include <cuda_runtime.h>
 
@@ -40,13 +41,15 @@ public:
         bool init_done = false;
         cudaError_t init_err = cudaSuccess;
         th_ = std::thread([this, &init_mu, &init_cv, &init_done, &init_err] {
+            (void) basalt::platform::pin_current_thread_to_helper_cpus();
             const cudaError_t ce = cudaSetDevice(dev_);
             {
                 std::lock_guard<std::mutex> lk(init_mu);
                 init_err = ce;
                 init_done = true;
+                // The caller owns init_cv and may return as soon as it reacquires init_mu.
+                init_cv.notify_one();
             }
-            init_cv.notify_one();
             if (ce != cudaSuccess) return;
             constexpr auto kSpin = std::chrono::microseconds(200);
             auto last_busy = std::chrono::steady_clock::now();

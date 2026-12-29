@@ -1,7 +1,12 @@
+#ifdef __linux__
+#include <sched.h>
+#include <unistd.h>
+#endif
 // src/core/conversation_store_format.cpp - the conversation store container format: file names and keys, the section table, writing a container, reading its index and parts.
 #include "conversation_store_format.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
@@ -355,7 +360,8 @@ bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) 
     }
 
     std::atomic<size_t> next{0};
-    auto work = [&] {
+    auto work = [&](bool pin_smt) {
+        if (pin_smt) (void) basalt::platform::pin_current_thread_to_helper_cpus();
         for (;;) {
             const size_t i = next.fetch_add(1, std::memory_order_relaxed);
             if (i >= jobs.size()) break;
@@ -372,11 +378,11 @@ bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) 
     } pool;
     try {
         pool.threads.reserve(n_threads - 1);
-        for (size_t t = 1; t < n_threads; ++t) pool.threads.emplace_back(work);
+        for (size_t t = 1; t < n_threads; ++t) pool.threads.emplace_back(work, true);
     } catch (const std::system_error&) {
     } catch (const std::bad_alloc&) {
     }
-    work();
+    work(false);
     return true;
 }
 
@@ -580,7 +586,11 @@ Read read_parts(const std::vector<Source>& files, const std::vector<Part>& parts
         }
     };
     std::vector<std::thread> pool;
-    for (int t = 1; t < n_threads; ++t) pool.emplace_back(work, t);
+    for (int t = 1; t < n_threads; ++t)
+        pool.emplace_back([&work, t] {
+            (void) basalt::platform::pin_current_thread_to_helper_cpus();
+            work(t);
+        });
     work(0);
     for (auto& t : pool) t.join();
     bytes_read += got;

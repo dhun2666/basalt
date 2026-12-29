@@ -104,6 +104,11 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>)
   # nvcc takes host-compiler options through -Xcompiler, and this reaches every CUDA target.
   string(APPEND CMAKE_CUDA_FLAGS " -Xcompiler=/Zc:__cplusplus")
+else()
+  string(APPEND CMAKE_CUDA_FLAGS " -Xcompiler=-march=znver5 --threads 4")
+  # X870E: global rather than on the `warnings` target, so that std_pch and every source that loads it get the same
+  # flags (a header compiled with other flags is read as text instead, which fails without the CUDA include path).
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-march=znver5> $<$<COMPILE_LANGUAGE:CXX>:-mtune=znver5>)
 endif()
 # CCCL in CUDA 13.2 and later rejects cl.exe's traditional preprocessor (C1189); nvcc's default Windows host is cl.exe.
 if(WIN32)
@@ -161,7 +166,7 @@ if(MSVC)
   set(_isa_avxvnniint8_flags "/arch:AVX2;-D__F16C__=1;-D__AVXVNNIINT8__=1")
   set(_isa_avx1_flags "/arch:AVX")
 else()
-  set(_isa_avx512_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
+  set(_isa_avx512_flags "-march=znver5;-mtune=znver5;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
   set(_isa_avx512_novbmi_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mno-avx512vbmi;-mf16c;-mfma")
   # A per-feature -mavx2 does not disable AVX-512 inherited from a global -march=native. Keep every lower-ISA
   # file below EVEX: the compiler may otherwise use AVX-512 forms anywhere in the file, including its fallback code.

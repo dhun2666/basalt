@@ -78,17 +78,19 @@ __device__ __forceinline__ void unpack16_to_smem(uint4 raw, __nv_bfloat16* dst) 
     *reinterpret_cast<uint4*>(dst + 8) = make_uint4(p2.x, p2.y, p3.x, p3.y);
 }
 
-// Single K/V staging buffer plus unioned s/p keeps static block smem within half of the 48 KiB carveout for 2 blocks/SM
-// (and shrinks for MAX_H == 8 so higher CTA residency fits).
+constexpr int kAttnHeadTile = 16;   // query heads per block (m16n8k16 MMA tile); Flash 32 heads runs 2 tiles
+
+// Single K/V staging buffer plus unioned s/p keeps static block smem below half of the 48 KiB carveout for 2 blocks/SM.
 template <int MAX_H = kSdsaMaxHeads>
 struct AttnSmem {
+    static constexpr int H = MAX_H < kAttnHeadTile ? MAX_H : kAttnHeadTile;
     __nv_bfloat16 kv[kAttnKeys][kKvLd];
     union {
-        float s[2][MAX_H][kAttnKeys];
-        __nv_bfloat16 p[2][MAX_H][kPLd];
+        float s[2][H][kAttnKeys];
+        __nv_bfloat16 p[2][H][kPLd];
     };
     float ks[2][kAttnKeys], vs[2][kAttnKeys];
-    float m[MAX_H], l[MAX_H], alpha[MAX_H];
+    float m[H], l[H], alpha[H];
 };
 static_assert(sizeof(AttnSmem<kSdsaMaxHeads>) <= 22528, "AttnSmem<16> must fit 2 blocks per SM in 48 KiB static smem");
 static_assert(sizeof(AttnSmem<8>) <= 20480, "AttnSmem<8> must fit 3+ blocks per SM on sm_120");
@@ -159,10 +161,14 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
                                   const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                   const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
                                   float* __restrict__ outs, float* __restrict__ out, int r0, AttnSmem<MAX_H>& sm) {
-    static_assert(MAX_H == 8 || MAX_H == kSdsaMaxHeads, "MAX_H must be 8 or kSdsaMaxHeads");
+    static_assert(MAX_H == 8 || MAX_H == 16 || MAX_H == kSdsaMaxHeads, "MAX_H must be 8, 16 or kSdsaMaxHeads");
     const int rs = WHOLE_ROW ? (int) blockIdx.x : (int) blockIdx.y;
     const int r = r0 + rs;
     const int c = WHOLE_ROW ? 0 : (int) blockIdx.x;
+    constexpr int H_TILE = AttnSmem<MAX_H>::H;
+    const int h0 = (WHOLE_ROW ? (int) blockIdx.y : (int) blockIdx.z) * H_TILE;
+    const int h_cnt = min(H_TILE, heads - h0);
+    if (h_cnt <= 0) return;
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     const int32_t k0 = WHOLE_ROW ? 0 : c * kAttnChunk;
@@ -191,7 +197,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     uint32_t qa[8][kQRegs];
     {
         const float* qr = q + (size_t) r * ld_q;
-        auto at = [&](int h, int d) { return h < heads ? qr[(size_t) h * kSdsaHeadDim + d] : 0.f; };
+        auto at = [&](int h, int d) { return h < h_cnt ? qr[(size_t) (h0 + h) * kSdsaHeadDim + d] : 0.f; };
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             const int d = grp * 128 + ks * 16 + 2 * t;
@@ -205,7 +211,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
             }
         }
     }
-    if (tid < MAX_H) {
+    if (tid < H_TILE) {
         sm.m[tid] = -INFINITY;
         sm.l[tid] = 0.f;
     }
@@ -259,10 +265,10 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
             float sv[2] = {-INFINITY, -INFINITY}, mx = -INFINITY;
             if (h < MAX_H) {
 #pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    sv[e] = h < heads && kp + e < nt ? (sm.s[0][h][kp + e] + sm.s[1][h][kp + e]) * scale : -INFINITY;
-                    mx = fmaxf(mx, sv[e]);
-                }
+            for (int e = 0; e < 2; ++e) {
+                sv[e] = h < h_cnt && kp + e < nt ? (sm.s[0][h][kp + e] + sm.s[1][h][kp + e]) * scale : -INFINITY;
+                mx = fmaxf(mx, sv[e]);
+            }
             }
             __syncthreads();   // sm.s is read by all threads before sm.p reuses its union storage
             if (h < MAX_H) {   // warp-uniform for both MAX_H == 8 (warps 0..3) and MAX_H == 16 (all warps)
@@ -339,32 +345,27 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     }
 
     if constexpr (WHOLE_ROW) {
-        const float l0 = sm.l[g];
-        const float l1 = (MAX_H > 8 && g + 8 < kSdsaMaxHeads) ? sm.l[g + 8] : 1.f;
+        const float l0 = sm.l[g], l1 = g + 8 < H_TILE ? sm.l[g + 8] : 1.f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
-            if (g < heads)
-                *reinterpret_cast<float2*>(out + ((size_t) r * heads + g) * kSdsaHeadDim + d) =
+            if (g < h_cnt)
+                *reinterpret_cast<float2*>(out + ((size_t) r * heads + h0 + g) * kSdsaHeadDim + d) =
                     make_float2(o[j][0] / l0, o[j][1] / l0);
-            if constexpr (MAX_H > 8) {
-                if (g + 8 < heads)
-                    *reinterpret_cast<float2*>(out + ((size_t) r * heads + g + 8) * kSdsaHeadDim + d) =
-                        make_float2(o[j][2] / l1, o[j][3] / l1);
-            }
+            if (g + 8 < h_cnt)
+                *reinterpret_cast<float2*>(out + ((size_t) r * heads + h0 + g + 8) * kSdsaHeadDim + d) =
+                    make_float2(o[j][2] / l1, o[j][3] / l1);
         }
     } else {
-        const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads;
+        const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads + (size_t) h0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
-            if (g < heads) *reinterpret_cast<float2*>(outs + (pi + g) * kSdsaHeadDim + d) = make_float2(o[j][0], o[j][1]);
-            if constexpr (MAX_H > 8) {
-                if (g + 8 < heads)
-                    *reinterpret_cast<float2*>(outs + (pi + g + 8) * kSdsaHeadDim + d) = make_float2(o[j][2], o[j][3]);
-            }
+            if (g < h_cnt) *reinterpret_cast<float2*>(outs + (pi + g) * kSdsaHeadDim + d) = make_float2(o[j][0], o[j][1]);
+            if (g + 8 < h_cnt)
+                *reinterpret_cast<float2*>(outs + (pi + g + 8) * kSdsaHeadDim + d) = make_float2(o[j][2], o[j][3]);
         }
-        if (tid < heads) parts[pi + tid] = {sm.m[tid], sm.l[tid]};
+        if (tid < h_cnt) parts[pi + tid] = {sm.m[tid], sm.l[tid]};
     }
 }
 

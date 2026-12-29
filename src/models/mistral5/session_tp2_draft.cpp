@@ -66,36 +66,59 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         bk::native_quantize_q8_1(ds.cat, w.xq, (int) mt.eh.K, 1, st);
         bk::native_mxfp8_mmvq(mt.eh.w, w.xq, ds.x, (int) mt.eh.K, (int) mt.eh.rows, 1, st);
 
-        // the experts' and the mixer's norms of the one row (w.xa is free once mtp_concat has read it)
-        bk::rms_norm_rows(ds.x, mt.moe.norm, 1, E, eps, w.xr, st);
-        bk::rms_norm_rows(ds.x, mt.attn_norm, 1, E, eps, w.xa, st);
-        bk::RouterArgs ra;
-        ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
-        ra.gate = bk::RouterGate::Sigmoid;
-        bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w,
-                                     w.lat, LT, LT, E, 1, st);
-        bk::router_select(w.rlog, mt.moe.bias, 1, ra, w.ids, w.rw, st);
-        cudaEventRecord(fork_ev, st);
-        cudaStreamWaitEvent(side, fork_ev, 0);
-        {
-            const bk::PdlScope pdl(true, true);
-            moe_local_tp2(rank, w, mt.moe, 1, w.ids, side);
-        }
-        cudaEventRecord(join_ev, side);
-
-        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, 1, pos, keys, w.upd, false);
-        cudaStreamWaitEvent(st, join_ev, 0);
-
-        // Single-CTA fused all-reduce for sdsa.out (3072) and moe_latent (768).
-        tp_mtp_sdsa_moe_ar(ds.x, w.upd, ds.res, w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), k, E, LT,
-                           mt.moe.lat_norm, eps, w.latn, sync, st);
-
-        bk::rms_norm_rows(ds.res, mt.ffn_norm, 1, E, eps, w.xf, st);
-        shared_expert_tp2(rank, w, mt.moe, w.xf, 1, w.upd, false);
+        const auto ra = g_.router_args();
         const int half_lt = LT / 2;
-        bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, mt.moe.lat_up.w, w.routed, E, half_lt, E, 1, st);
-        // Fused all-reduce (sh_down + lat_up), residual add, RMSNorm, and Q8_1 quantization.
-        tp_mtp_ffn_ar_norm(w.upd, w.routed, ds.res, mt.norm, eps, 1, E, w.hn, w.xq, sync, st);
+        if (mt.moe.norm) {
+            // Nano MTP: routed experts read the block input beside the sparse attention and shared expert.
+            bk::rms_norm_rows(ds.x, mt.moe.norm, 1, E, eps, w.xr, st);
+            bk::rms_norm_rows(ds.x, mt.attn_norm, 1, E, eps, w.xa, st);
+            bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w,
+                                         w.lat, LT, LT, E, 1, st);
+            bk::router_select(w.rlog, mt.moe.bias, 1, ra, w.ids, w.rw, st);
+            cudaEventRecord(fork_ev, st);
+            cudaStreamWaitEvent(side, fork_ev, 0);
+            {
+                const bk::PdlScope pdl(true, true);
+                moe_local_tp2(rank, w, mt.moe, 1, w.ids, side);
+            }
+            cudaEventRecord(join_ev, side);
+
+            sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, 1, pos, keys, w.upd, false);
+            cudaStreamWaitEvent(st, join_ev, 0);
+
+            // Single-CTA fused all-reduce for sdsa.out (3072) and moe_latent (768).
+            tp_mtp_sdsa_moe_ar(ds.x, w.upd, ds.res, w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), k, E, LT,
+                               mt.moe.lat_norm, eps, w.latn, sync, st);
+
+            bk::rms_norm_rows(ds.res, mt.ffn_norm, 1, E, eps, w.xf, st);
+            shared_expert_tp2(rank, w, mt.moe, w.xf, 1, w.upd, false);
+            bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, mt.moe.lat_up.w, w.routed, E, half_lt, E, 1, st);
+            // Fused all-reduce (sh_down + lat_up), residual add, RMSNorm, and Q8_1 quantization.
+            tp_mtp_ffn_ar_norm(w.upd, w.routed, ds.res, mt.norm, eps, 1, E, w.hn, w.xq, sync, st);
+        } else {
+            // Flash 422B post-attention MTP MoE: attention first, then routed and shared experts both read ffn_norm(res).
+            bk::rms_norm_rows(ds.x, mt.attn_norm, 1, E, eps, w.xa, st);
+            sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, 1, pos, keys, w.upd, false);
+            tp_mtp_sdsa_moe_ar(ds.x, w.upd, ds.res, nullptr, nullptr, nullptr, nullptr, 0, E, 0, nullptr, eps, nullptr,
+                               sync, st, 1);
+            bk::rms_norm_rows(ds.res, mt.ffn_norm, 1, E, eps, w.xf, st);
+            bk::bf16_gemv_fp32_mmvf_pair(w.xf, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w,
+                                         w.lat, LT, LT, E, 1, st);
+            bk::router_select(w.rlog, mt.moe.bias, 1, ra, w.ids, w.rw, st);
+            cudaEventRecord(fork_ev, st);
+            cudaStreamWaitEvent(side, fork_ev, 0);
+            {
+                const bk::PdlScope pdl(true, true);
+                moe_local_tp2(rank, w, mt.moe, 1, w.ids, side);
+            }
+            cudaEventRecord(join_ev, side);
+            shared_expert_tp2(rank, w, mt.moe, w.xf, 1, w.upd, false);
+            cudaStreamWaitEvent(st, join_ev, 0);
+            tp_latent_merge_allreduce_norm(w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), 1, k, LT,
+                                           mt.moe.lat_norm, eps, w.latn, nullptr, nullptr, nullptr, nullptr, sync, st);
+            bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, mt.moe.lat_up.w, w.routed, E, half_lt, E, 1, st);
+            tp_mtp_ffn_ar_norm(w.upd, w.routed, ds.res, mt.norm, eps, 1, E, w.hn, w.xq, sync, st);
+        }
 
         // Each card screens its half of the subset draft vocabulary, then reduces the 16-byte partial into identical
         // (token_id, prob) on both ranks.
@@ -133,29 +156,54 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     mtp_concat(w.xa, rank == 0 ? tap_ : r1_.tap, mt.enorm, mt.hnorm, eps, rows, E, w.proj, st);
     bk::native_quantize_q8_1(w.proj, w.xq, (int) mt.eh.K, rows, st);
     bk::native_mxfp8_mmvq(mt.eh.w, w.xq, x, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
-    bk::rms_norm_rows(x, mt.moe.norm, rows, E, eps, w.xr, st);
-    bk::RouterArgs ra;
-    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
-    bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w, w.lat,
-                                 LT, LT, E, rows, st);
-    bk::router_select(w.rlog, mt.moe.bias, rows, ra, w.ids, w.rw, st);
-    cudaEventRecord(fork_ev, st);
-    cudaStreamWaitEvent(side, fork_ev, 0);
-    {
-        const bk::PdlScope pdl(true, true);
-        moe_local_tp2(rank, w, mt.moe, rows, w.ids, side);
-    }
-    cudaEventRecord(join_ev, side);
-    bk::rms_norm_rows(x, mt.attn_norm, rows, E, eps, w.xa, st);
-    sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, keys, w.upd, false);
-    cudaStreamWaitEvent(st, join_ev, 0);
-    tp_mtp_sdsa_moe_ar(x, w.upd, res, w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), k, E, LT,
-                       mt.moe.lat_norm, eps, w.latn, sync, st, rows);
-    bk::rms_norm_rows(res, mt.ffn_norm, rows, E, eps, w.xf, st);
-    shared_expert_tp2(rank, w, mt.moe, w.xf, rows, w.upd, false);
+    const auto ra = g_.router_args();
     const int half_lt = LT / 2;
-    bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, mt.moe.lat_up.w, w.routed, E, half_lt, E, rows, st);
-    tp_mtp_ffn_ar_norm(w.upd, w.routed, res, mt.norm, eps, rows, E, w.hn, nullptr, sync, st);
+    if (mt.moe.norm) {
+        bk::rms_norm_rows(x, mt.moe.norm, rows, E, eps, w.xr, st);
+        bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w, w.lat,
+                                     LT, LT, E, rows, st);
+        bk::router_select(w.rlog, mt.moe.bias, rows, ra, w.ids, w.rw, st);
+        cudaEventRecord(fork_ev, st);
+        cudaStreamWaitEvent(side, fork_ev, 0);
+        {
+            const bk::PdlScope pdl(true, true);
+            moe_local_tp2(rank, w, mt.moe, rows, w.ids, side);
+        }
+        cudaEventRecord(join_ev, side);
+        bk::rms_norm_rows(x, mt.attn_norm, rows, E, eps, w.xa, st);
+        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, keys, w.upd, false);
+        cudaStreamWaitEvent(st, join_ev, 0);
+        tp_mtp_sdsa_moe_ar(x, w.upd, res, w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), k, E, LT,
+                           mt.moe.lat_norm, eps, w.latn, sync, st, rows);
+        bk::rms_norm_rows(res, mt.ffn_norm, rows, E, eps, w.xf, st);
+        shared_expert_tp2(rank, w, mt.moe, w.xf, rows, w.upd, false);
+        bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, mt.moe.lat_up.w, w.routed, E, half_lt, E, rows, st);
+        tp_mtp_ffn_ar_norm(w.upd, w.routed, res, mt.norm, eps, rows, E, w.hn, nullptr, sync, st);
+    } else {
+        // Flash post-attention MTP, batched verify rows: attention first, then the FFN MoE reads ffn_norm(res).
+        bk::rms_norm_rows(x, mt.attn_norm, rows, E, eps, w.xa, st);
+        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, keys, w.upd, false);
+        for (int r = 0; r < rows; ++r)
+            tp_mtp_sdsa_moe_ar(x + (size_t) r * E, w.upd + (size_t) r * E, res + (size_t) r * E, nullptr, nullptr,
+                               nullptr, nullptr, 0, E, 0, nullptr, eps, nullptr, sync, st, 1);
+        bk::rms_norm_rows(res, mt.ffn_norm, rows, E, eps, w.xf, st);
+        bk::bf16_gemv_fp32_mmvf_pair(w.xf, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w, w.lat,
+                                     LT, LT, E, rows, st);
+        bk::router_select(w.rlog, mt.moe.bias, rows, ra, w.ids, w.rw, st);
+        cudaEventRecord(fork_ev, st);
+        cudaStreamWaitEvent(side, fork_ev, 0);
+        {
+            const bk::PdlScope pdl(true, true);
+            moe_local_tp2(rank, w, mt.moe, rows, w.ids, side);
+        }
+        cudaEventRecord(join_ev, side);
+        shared_expert_tp2(rank, w, mt.moe, w.xf, rows, w.upd, false);
+        cudaStreamWaitEvent(st, join_ev, 0);
+        tp_latent_merge_allreduce_norm(w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), rows, k, LT,
+                                       mt.moe.lat_norm, eps, w.latn, nullptr, nullptr, nullptr, nullptr, sync, st);
+        bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, mt.moe.lat_up.w, w.routed, E, half_lt, E, rows, st);
+        tp_mtp_ffn_ar_norm(w.upd, w.routed, res, mt.norm, eps, rows, E, w.hn, nullptr, sync, st);
+    }
 
     tp_accept_row(pick, w.io, rows, w.hn, E, ds.hin, out, st);
     bk::native_quantize_q8_1(ds.hin, w.xq, E, 1, st);
@@ -166,7 +214,7 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
 
 bool Session::div_fits(int rows) const {
     const int64_t w = (int64_t) g_.n_embd + g_.n_latent;
-    return m_.mtp(0) != nullptr && rows >= 1 && rows <= kMaxDrafts + 1 && w <= 4096 &&
+    return m_.mtp(0) != nullptr && rows >= 1 && rows <= kMaxDrafts + 1 &&
            rows * w <= m_.tp_dec(0).max_f32_elems;
 }
 
@@ -241,20 +289,30 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     auto run_rank = [&](int rank, std::string& er) -> bool {
         const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
         Drafts& ds = rank == 0 ? ds_ : r1_.ds;
-        cudaMemcpyAsync(ds.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, st);
-        if (!dv) cudaMemcpyAsync(ds.hin, rank == 0 ? h_last_ : r1_.h_last, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, st);
+        cudaError_t ce = cudaMemcpyAsync(ds.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, st);
+        if (ce == cudaSuccess && !dv)
+            ce = cudaMemcpyAsync(ds.hin, rank == 0 ? h_last_ : r1_.h_last, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, st);
+        if (ce != cudaSuccess) {
+            m_.tp_abort_all();
+            er = std::string("drafter staging: ") + cudaGetErrorString(ce);
+            return false;
+        }
         if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode drafter gate aborted"; return false; }
         try {
             const bk::PdlScope pdl(true, true);
             if (mode == Mode::Replay) { if (!ds.graphs.at(key).launch(st, er)) { m_.tp_abort_all(); return false; } }
             else draft_chain_tp2(rank, steps, keys);
         } catch (const std::exception& e) { m_.tp_abort_all(); er = e.what(); return false; }
-        return cudaGetLastError() == cudaSuccess;
+        ce = cudaGetLastError();
+        if (ce == cudaSuccess) return true;
+        m_.tp_abort_all();
+        er = std::string("drafter launch: ") + cudaGetErrorString(ce);
+        return false;
     };
     if (steps > 0) m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });
     if (steps > 0 && (!ok0 || !ok1)) {
         m_.tp_recover_or_exit(2000);
-        return {model::Status::Error, "mistral5: tensor-mode drafter: " + (!ok0 ? e0 : e1)};
+        return {model::Status::Error, "mistral5: tensor-mode drafter: " + (!ok0 && e0 != "tensor-mode drafter gate aborted" ? e0 : e1)};
     }
     const int d0 = dv ? 1 : 0;   // the first draft's slot when draft-in-verify made it
     if (steps > 0) {

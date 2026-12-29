@@ -38,6 +38,7 @@ double measure_ram_read_gbps() {
     std::vector<std::thread> pool;
     for (size_t t = 0; t < threads; ++t)
         pool.emplace_back([&, t] {
+            (void) platform::pin_current_thread_to_helper_cpus();
             uint64_t* mine = buf.get() + t * per;
             for (size_t i = 0; i < per; ++i) mine[i] = i + t;   // first touch by the reader: pages land near it
             int seen = 0;

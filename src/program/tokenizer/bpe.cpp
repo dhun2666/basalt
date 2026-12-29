@@ -6,7 +6,13 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
+#ifdef __linux__
+#include <sched.h>
+#include <unistd.h>
+#endif
 
+#include "basalt/platform/cpu.hpp"
 #include "basalt/program/json_scan.hpp"
 #include "unicode_flags.hpp"
 #include "bpe_pair.hpp"
@@ -540,6 +546,113 @@ void Tokenizer::memo_grow() {
 bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, std::string& err) {
     pretokenize_(text.data(), text.size(), ends_);
     if (ends_.empty()) return true;
+    if (ends_.size() >= 32768) {
+        if (memo_.empty()) memo_grow();
+        const size_t n_pieces = ends_.size();
+        constexpr int kWorkers = 4;
+        std::vector<int32_t> parts[kWorkers];
+        std::string errs[kWorkers];
+        bool oks[kWorkers] = {true, true, true, true};
+        const size_t memo_mask_ro = memo_.size() - 1;
+        const MemoEntry* const memo_ro = memo_.data();
+        const char* const keys_ro = memo_keys_.data();
+        const int32_t* const ids_ro = memo_ids_.data();
+
+        auto worker_fn = [&](int w) {
+            if (w > 0) (void) basalt::platform::pin_current_thread_to_helper_cpus();
+            const size_t p0 = (n_pieces * (size_t) w) / kWorkers;
+            const size_t p1 = (n_pieces * (size_t) (w + 1)) / kWorkers;
+            std::vector<int32_t>& dst = parts[w];
+            dst.reserve((p1 - p0) * 3 / 2 + 16);
+            MergeScratch sc;
+            struct LocalEntry { uint64_t kw = 0; int32_t id = 0; uint8_t len = 0; };
+            std::vector<LocalEntry> lm(8192);
+            constexpr size_t lm_mask = 8191;
+
+            size_t begin = p0 == 0 ? 0 : ends_[p0 - 1];
+            for (size_t idx = p0; idx < p1; ++idx) {
+                const size_t end = ends_[idx];
+                const char* p = text.data() + begin;
+                const size_t n = end - begin;
+                begin = end;
+                if (n == 0) continue;
+                if (n == 1) {
+                    if (!spm_) {
+                        const int32_t id = byte_id_[(uint8_t) p[0]];
+                        if (id < 0) { errs[w] = "a byte has no token in the vocabulary"; oks[w] = false; return; }
+                        dst.push_back(id);
+                        continue;
+                    }
+                    if ((uint8_t) p[0] < 0x80) {
+                        dst.push_back(spm_ascii_[(uint8_t) p[0]]);
+                        continue;
+                    }
+                }
+                uint64_t kw = 0, h = 0;
+                if (n <= 8) {
+                    kw = pack_key8(p, n);
+                    h = hash_inline(kw, n);
+                    const LocalEntry& le = lm[(size_t) h & lm_mask];
+                    if (le.len == (uint8_t) n && le.kw == kw) {
+                        dst.push_back(le.id);
+                        continue;
+                    }
+                }
+                if (n <= kMemoMaxPiece && memo_used_ > 0) {
+                    bool hit = false;
+                    if (n <= 8) {
+                        size_t s = (size_t) h & memo_mask_ro;
+                        for (;;) {
+                            const MemoEntry& e = memo_ro[s];
+                            if (e.key_len == 0) break;
+                            if (e.key_len == (uint8_t) n && e.key == kw) {
+                                if (e.ids_len == 1) dst.push_back(e.id_or_off);
+                                else if (e.ids_len > 0) dst.insert(dst.end(), ids_ro + (uint32_t) e.id_or_off, ids_ro + (uint32_t) e.id_or_off + e.ids_len);
+                                hit = true;
+                                break;
+                            }
+                            s = (s + 1) & memo_mask_ro;
+                        }
+                    } else {
+                        h = hash_bytes(p, n);
+                        const uint32_t tag = (uint32_t) (h >> 32);
+                        size_t s = (size_t) h & memo_mask_ro;
+                        for (;;) {
+                            const MemoEntry& e = memo_ro[s];
+                            if (e.key_len == 0) break;
+                            if (e.key_len == (uint8_t) n && (uint32_t) (e.key >> 32) == tag &&
+                                std::memcmp(keys_ro + (uint32_t) e.key, p, n) == 0) {
+                                if (e.ids_len == 1) dst.push_back(e.id_or_off);
+                                else if (e.ids_len > 0) dst.insert(dst.end(), ids_ro + (uint32_t) e.id_or_off, ids_ro + (uint32_t) e.id_or_off + e.ids_len);
+                                hit = true;
+                                break;
+                            }
+                            s = (s + 1) & memo_mask_ro;
+                        }
+                    }
+                    if (hit) continue;
+                }
+                const size_t before = dst.size();
+                if (!merge_piece_with((const uint8_t*) p, n, sc, dst, errs[w])) { oks[w] = false; return; }
+                if (n <= 8 && dst.size() - before == 1) {
+                    lm[(size_t) h & lm_mask] = {kw, dst[before], (uint8_t) n};
+                }
+            }
+        };
+
+        std::thread ts[kWorkers - 1];
+        for (int w = 1; w < kWorkers; ++w) ts[w - 1] = std::thread(worker_fn, w);
+        worker_fn(0);
+        for (int w = 1; w < kWorkers; ++w) ts[w - 1].join();
+        for (int w = 0; w < kWorkers; ++w) {
+            if (!oks[w]) { err = errs[w]; return false; }
+        }
+        size_t total = out.size();
+        for (int w = 0; w < kWorkers; ++w) total += parts[w].size();
+        if (total > out.capacity()) out.reserve(std::max(total, out.capacity() * 2));
+        for (int w = 0; w < kWorkers; ++w) out.insert(out.end(), parts[w].begin(), parts[w].end());
+        return true;
+    }
     const size_t min_need = out.size() + ends_.size();
     if (min_need > out.capacity()) out.reserve(std::max(min_need, out.capacity() * 2));
     if (memo_.empty()) memo_grow();

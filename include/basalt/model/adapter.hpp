@@ -4,6 +4,7 @@
 // Each model lives in src/models/<arch>/ and registers an adapter under its architecture name. Shared code
 // never includes a model's headers, and models never include each other (tools/check_model_layering.sh).
 #pragma once
+#include "basalt/model/flag_defaults.hpp"
 
 #include "basalt/adapter/adapter.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
@@ -129,7 +130,8 @@ struct LoadRequest {
     bool mmap_experts = false;        ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
-    int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: fetched n-gram rows (0: off)
+    int64_t ple_row_cache = flag_default::ple_row_cache;
+    int ple_inflight = flag_default::ple_inflight;
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)

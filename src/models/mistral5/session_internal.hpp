@@ -189,7 +189,7 @@ private:
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(Mistral5Model& m) : m_(m), g_(m.local_geo()) {}
+    explicit Session(Mistral5Model& m, int slot = 0) : m_(m), g_(m.local_geo()), tp_slot_(slot) {}
     ~Session() override;
     bool init(std::string& err);
 
@@ -219,11 +219,12 @@ public:
     bool window_cold() const override { return window_cold_; }
     double window_capture_ms() const override { return capture_ms_; }
     double off_card_expert_share() const override;
-    // a short prompt reads as windows of kRows rows beside other requests (the rows of a session window)
-    int prompt_fold_window() const override { return kRows; }
+    // a short prompt reads as windows of kRows rows beside other requests (the rows of a session window); tensor mode
+    // reads its prompt on the pair's own path and never folds it into batch windows
+    int prompt_fold_window() const override { return m_.tp2() ? 1 : kRows; }
     int prompt_fold_rows() const override { return kRows; }
     bool prompt_fold_with_company() const override { return true; }
-    int64_t prompt_fold_read_limit() const override { return chunk_from(); }
+    int64_t prompt_fold_read_limit() const override { return m_.tp2() ? 0 : chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
     void between_requests() override;
     void end_prompt() override;
@@ -288,17 +289,19 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
-    int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    int prefill_window_rows() const override { return !m_.tp2() && m_.slots() > 1 ? kGridRows : 0; }
     /// With no slot decoding: up to a pass of grid chunks at once, so the experts off the card are copied in once for all of them.
     /// Every chunk still ends on the grid (prefill_chunk).
     int prefill_alone_rows() const override;
     /// A last piece that can ride in a pass comes in the call of the pass before it.
     int prefill_alone_min_rows() const override;
-    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+    int64_t prefill_between_min_rows() const override { return m_.tp2() ? 0 : 2 * (int64_t) kGridRows; }
+    int prefill_beside_rows() const override { return m_.tp2() ? 0 : std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
+    bool prefill_embeddings_tp2(const float* rows, int n_rows, int64_t pos, std::string& err);
     bool prefill_image_groups() const override;
     model::Result prefill_image_group(const model::PrefillImageSpan* images, int n_images,
                                       const model::PrefillCallbacks& callbacks) override {
@@ -312,6 +315,8 @@ public:
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
     const char* batch_name() const override { return "mistral5"; }
+    // Tensor mode serializes slot windows on the shared TP scratch: the batch driver runs each slot's decode_window in turn.
+    bool batch_ready() const override { return !m_.tp2(); }
     int64_t batch_context() const override { return m_.context(); }
     model::BatchShared& batch_shared() override;
     cudaStream_t batch_stream() const override { return stream_; }
@@ -464,6 +469,7 @@ private:
 
     Mistral5Model& m_;
     const Geometry& g_;
+    const int tp_slot_;   // the owning session of the most recent TP route log
     TpRank1 r1_;
     int32_t* keep_d_[2] = {};                // device [1] per card: the head's keep mode (1 greedy, k > 1 top k, 0 all)
     int32_t* keep_h_ = nullptr;              // portable pinned [kStage]

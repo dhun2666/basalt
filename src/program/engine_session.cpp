@@ -5,6 +5,7 @@
 
 #include <filesystem>
 
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/program/load_summary.hpp"
@@ -80,6 +81,7 @@ private:
         emit(sum_.tick(now()));
     }
     void run() {
+        (void) basalt::platform::pin_current_thread_to_helper_cpus();
         std::unique_lock<std::mutex> lk(mu_);
         while (!quit_) {
             lk.unlock();

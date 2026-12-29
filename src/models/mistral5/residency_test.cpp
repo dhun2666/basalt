@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
+#include <stdexcept>
 
 namespace {
 using basalt::models::mistral5::DecodePlan;

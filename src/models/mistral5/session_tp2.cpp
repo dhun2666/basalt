@@ -501,14 +501,11 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             continue;
         }
         if (b.moe.layer >= 0) {
-            bk::RouterArgs ra;
-            ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
-            ra.gate = bk::RouterGate::Sigmoid;
-            // With experts off the cards, rank 0's router writes the choice log itself: a copy on `side` would queue behind the
-            // mixer's projection on `st` and hold back the card's own experts.
-            int32_t* ids = rank == 0 && tp_ex->off_card() ? tp_ex->choices_r0(b.moe.layer) : w.ids;
+            // The layer destination is constant for a graph shape. The join precedes the rank-0 D2H read.
+            int32_t* ids = rank == 0 ? tp_ex->choices_r0(b.moe.layer, rows) : w.ids;
+            const auto ra = g_.router_args();
             const auto xr_bits = reinterpret_cast<uintptr_t>(w.xr);
-            if ((rows == 16 || rows == 32) && k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
+            if (!g_.router_bias_logit && (rows == 16 || rows == 32) && k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
                 !(xr_bits & 7u) && !(reinterpret_cast<uintptr_t>(b.moe.lat_down.w) & 3u)) {
                 // Wide windows: mmvf_multi(router) + fused router_select_latent matches mmvf_pair bits so 16/32-row
                 // verify stays bit-exact with 1-row decode while fusing top-10 selection with lat_down.
@@ -610,14 +607,25 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
 bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
                           bool exact_logits, bool div, const float* embeds) {
     TpExpertStore* ex = m_.tp_experts();
+    if (rows < 1 || rows > w_.R || rows > m_.window_rows()) {
+        err = "tensor-mode input exceeds the window capacity";
+        return false;
+    }
+    const bool has_embeds = embeds != nullptr;
     div_win_ = div_ready_ = false;
     div = div && head == rows && div_fits(rows);
     if (!ex->begin_window(stream_, r1_.stream, m_.tp_worker(), err)) return false;
 
     const int slot = (int) (stage_n_ % kStage);
     if (stage_n_ >= (uint64_t) kStage) {
-        m_.tp_worker().run_pair([&] { core::window_sync::host_sync(stage_ev_[slot]); },
-                                [&] { core::window_sync::host_sync(r1_.stage_ev[slot]); });
+        bool s0 = false, s1 = false;
+        m_.tp_worker().run_pair([&] { s0 = core::window_sync::host_sync(stage_ev_[slot]) == cudaSuccess; },
+                                [&] { s1 = core::window_sync::host_sync(r1_.stage_ev[slot]) == cudaSuccess; });
+        if (!s0 || !s1) {
+            m_.tp_recover_or_exit(2000);
+            err = "tensor-mode window staging wait failed";
+            return false;
+        }
     }
     ++stage_n_;
     int32_t* io_slot = io_h_ + (size_t) slot * 2 * w_.R;
@@ -741,9 +749,18 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
         const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
         Work& w = rank == 0 ? w_ : r1_.w;
         cudaEvent_t& sev = rank == 0 ? stage_ev_[slot] : r1_.stage_ev[slot];
-        cudaMemcpyAsync(w.io, io_slot, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, st);
-        if (head > 0) cudaMemcpyAsync(keep_d_[rank], keep_h_ + slot, sizeof(int32_t), cudaMemcpyHostToDevice, st);
-        cudaEventRecord(sev, st);
+        // Neither GPU may enter a collective if the peer could not stage its input.
+        cudaError_t ce = cudaMemcpyAsync(w.io, io_slot, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, st);
+        if (ce == cudaSuccess && head > 0)
+            ce = cudaMemcpyAsync(keep_d_[rank], keep_h_ + slot, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        if (ce == cudaSuccess && has_embeds)
+            ce = cudaMemcpyAsync(w.hn, embeds, (size_t) rows * g_.n_embd * sizeof(float), cudaMemcpyHostToDevice, st);
+        if (ce == cudaSuccess) ce = cudaEventRecord(sev, st);
+        if (ce != cudaSuccess) {
+            m_.tp_abort_all();
+            er = std::string("tensor-mode window staging: ") + cudaGetErrorString(ce);
+            return false;
+        }
         if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode launch gate aborted"; return false; }
         try {
             const bk::PdlScope pdl(true, true);
@@ -751,37 +768,38 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                 auto& gmap = rank == 0 ? graphs_ : r1_.graphs;
                 if (!gmap.at(key).launch(st, er)) { m_.tp_abort_all(); return false; }
             } else {
-                if (embeds) {
-                    cudaMemcpyAsync(w.hn, embeds, (size_t) rows * g_.n_embd * 4, cudaMemcpyHostToDevice, st);
+                if (has_embeds) {
                     replicate_streams(w.hn, rows, g_.n_embd, w.streams, st);
-                } else embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
+                } else {
+                    embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
+                }
                 body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
                 if (div) div_rows_tp2(rank, w, rows, keys);
             }
         } catch (const std::exception& e) { m_.tp_abort_all(); er = e.what(); return false; }
-        if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
+        if (const cudaError_t status = cudaGetLastError(); status != cudaSuccess) {
             m_.tp_abort_all();
-            er = std::string("CUDA: ") + cudaGetErrorString(ce);
+            er = std::string("CUDA: ") + cudaGetErrorString(status);
             return false;
         }
         return true;
     };
     m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });
-    // Both ranks have launched before issue_copies binds rank 1 copy stream waits to done_ev[1][l].
-    ex->issue_copies(m_.tp_worker());
-    ex->end_window_r0(rows, stream_);
     if (!ok0 || !ok1) {
         m_.tp_recover_or_exit(2000);
-        err = !ok0 ? e0 : e1;
+        err = !ok0 && e0 != "tensor-mode launch gate aborted" ? e0 : e1;
         return false;
     }
+    // Never bind promotion waits or learn a partial log after a failed launch.
+    ex->issue_copies(m_.tp_worker());
+    ex->end_window_r0(tp_slot_, rows, stream_);
 
     head_full_ = (head == 0 || keep_mode == 0);
     head_exact_ = (head == 0 || !use_vhead);
     last_tp_greedy_ = (head > 0 && keep_mode == 1);
     win_pos_ = pos0, win_rows_ = rows, win_row0_ = 0;
-    win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
-    if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
+    if (tokens) win_tok_.assign(tokens, tokens + rows);
+    else win_tok_.assign((size_t) rows, g_.img_token);
     return !ex->failed(err);
 }
 
@@ -826,6 +844,31 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
         return false;
     }
     head_full_ = head_exact_ = true;
+    return true;
+}
+
+// Tensor-mode image embeddings: feed picture rows into the decode-window path in windows (row by row state/caches),
+// with the token history recording the image token as the non-tensor path does.
+bool Session::prefill_embeddings_tp2(const float* rows, int n_rows, int64_t pos, std::string& err) {
+    const int E = g_.n_embd;
+    for (int t0 = 0; t0 < n_rows;) {
+        if (t0 > 0 && !settle(pos + t0, err)) return false;
+        const int n = std::min(w_.R, n_rows - t0);
+        if (!forward_tp2(nullptr, n, pos + t0, 0, 0, err, false, false, rows + (size_t) t0 * (size_t) E)) return false;
+        hist_.insert(hist_.end(), (size_t) n, g_.img_token);
+        t0 += n;
+    }
+    head_rows_ = 0;
+    head_full_ = true;
+    bool s0 = false, s1 = false;
+    m_.tp_worker().run_pair([&] { s0 = cudaStreamSynchronize(stream_) == cudaSuccess; },
+                            [&] { s1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
+    if (!s0 || !s1 || m_.tp_timed_out_any()) {
+        m_.tp_recover_or_exit(2000);
+        err = "tensor-mode picture sync failed";
+        return false;
+    }
+    stale_ = false;
     return true;
 }
 

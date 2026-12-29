@@ -26,6 +26,10 @@ target_link_libraries(model_mistral5 PUBLIC adapter_bank model tokenizer spec en
   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
+  add_executable(mistral5_flash_policy_test src/models/mistral5/flash_policy_test.cpp)
+  target_include_directories(mistral5_flash_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mistral5_flash_policy_test PRIVATE core_host)
+  basalt_cpu_test(NAME mistral5_flash_policy_test COMMAND mistral5_flash_policy_test)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
     src/models/mistral5/kernels/bench_mma_peak.cu)
   set_target_properties(mistral5_kernels_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
@@ -68,6 +72,12 @@ if(BUILD_TESTING)
   add_executable(mistral5_pass_plan_test src/models/mistral5/pass_plan_test.cpp)
   target_include_directories(mistral5_pass_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_pass_plan_test COMMAND mistral5_pass_plan_test)
+  add_executable(mistral5_tp_routes_test src/models/mistral5/tp_routes_test.cpp)
+  target_include_directories(mistral5_tp_routes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_cpu_test(NAME mistral5_tp_routes_test COMMAND mistral5_tp_routes_test)
+  add_executable(mistral5_tp_flash_test src/models/mistral5/tp_flash_test.cpp)
+  target_include_directories(mistral5_tp_flash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME mistral5_tp_flash_test COMMAND mistral5_tp_flash_test)
   add_executable(mistral5_gdp_tc_plan_test src/models/mistral5/gdp_tc_plan_test.cpp)
   target_include_directories(mistral5_gdp_tc_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(mistral5_gdp_tc_plan_test PRIVATE warnings)
@@ -146,4 +156,40 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_tp2_parity PRIVATE model_mistral5 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_tp2_parity COMMAND mistral5_tp2_parity)
   set_tests_properties(mistral5_tp2_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+  # Focused Mistral-5-Flash 422B TP=2 validation profile. The real memory plans use FP8 KV, so this label selects
+  # the --flash-fp8/--flash-mxfp4 entry points and tests verified to have no INT8 KV path; the generic tests above
+  # and below keep their arguments and labels untouched (including the generic INT8 KV fixtures).
+  function(_mistral5_flash_tp2_label test_name)
+    set_property(TEST ${test_name} APPEND PROPERTY LABELS mistral5_flash_tp2)
+  endfunction()
+  function(_mistral5_flash_tp2_register)
+    # Deferred to the end of this directory: model_libs.cmake runs before tests_runs_kernels.cmake and
+    # cpu_prefill_libs.cmake/tests_prefill_cpu.cmake, which create several targets and tests referenced here
+    # (ggml_quants, router_geometry_test, native_expert_parity, moe_mxfp8_test).
+    add_executable(mistral5_tp_flash_mxfp4_test src/models/mistral5/tp_flash_mxfp4_test.cpp)
+    target_include_directories(mistral5_tp_flash_mxfp4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(mistral5_tp_flash_mxfp4_test PRIVATE ggml_quants)
+    basalt_cpu_test(NAME mistral5_tp_flash_mxfp4_test COMMAND mistral5_tp_flash_mxfp4_test)
+    _mistral5_flash_tp2_label(mistral5_tp_flash_mxfp4_test)
+
+    basalt_gpu_test(NAME mistral5_sdsa_parity_flash_fp8 COMMAND mistral5_sdsa_parity --flash-fp8)
+    _mistral5_flash_tp2_label(mistral5_sdsa_parity_flash_fp8)
+    basalt_gpu_test(NAME mistral5_prefill_tp2_ops_test_flash_fp8 COMMAND mistral5_prefill_tp2_ops_test --flash-fp8)
+    set_tests_properties(mistral5_prefill_tp2_ops_test_flash_fp8 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    _mistral5_flash_tp2_label(mistral5_prefill_tp2_ops_test_flash_fp8)
+    basalt_gpu_test(NAME native_expert_parity_flash_mxfp4 COMMAND native_expert_parity --flash-mxfp4)
+    set_tests_properties(native_expert_parity_flash_mxfp4 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    _mistral5_flash_tp2_label(native_expert_parity_flash_mxfp4)
+    basalt_gpu_test(NAME moe_mxfp8_test_flash_mxfp4 COMMAND moe_mxfp8_test --flash-mxfp4)
+    set_tests_properties(moe_mxfp8_test_flash_mxfp4 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    _mistral5_flash_tp2_label(moe_mxfp8_test_flash_mxfp4)
+
+    # No INT8 KV in these paths: router geometry, TP kernel/Q8_1/MXFP4 ops, host route accounting, host flash geometry.
+    foreach(_t router_geometry_test mistral5_tp_ops_test mistral5_tp_routes_test mistral5_tp_flash_test)
+      _mistral5_flash_tp2_label(${_t})
+    endforeach()
+  endfunction()
+  cmake_language(DEFER CALL _mistral5_flash_tp2_register)
 endif()

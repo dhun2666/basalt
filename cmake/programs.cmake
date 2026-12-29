@@ -129,6 +129,8 @@ target_link_libraries(grammar PUBLIC json platform PRIVATE warnings)
 add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp src/program/tokenizer/bpe_merge.cpp
             src/program/tokenizer/unicode_flags.cpp src/program/tokenizer/pretok_qwen35.cpp
             src/program/tokenizer/pretok_glm4.cpp src/program/tokenizer/pretok_cased.cpp)
+# bpe.cpp pins helper threads through basalt::platform (ffb3aed93), so the library and the
+# test that compiles its sources directly need the platform target on their link line.
 target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenizer)
 target_link_libraries(tokenizer PUBLIC json platform PRIVATE warnings)
 if(BUILD_TESTING)

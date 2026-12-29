@@ -14,6 +14,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "../kernels/cpu/sectors/async.hpp"
@@ -83,10 +84,16 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
+        core::policy::Homes homes_l = homes_;
+        if (!peers_.empty() && peer_for(l) == nullptr) {
+            homes_l.peer = 0;
+            if (homes_.ram == 0 && homes_.file > 0) homes_l.file = n_expert_ - homes_l.main;
+            else homes_l.ram = n_expert_ - homes_l.main - homes_l.file;
+        }
         int dup_left = ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, ram_places_) : 0;
         double stripe_share = 0.0;
         const bool uniform = !peer_compact_ && !has_per_expert(l);
-        if (uniform && !lead_on_ && homes_.peer > 0 && !peers_.empty()) {
+        if (uniform && !lead_on_ && homes_l.peer > 0 && !peers_.empty()) {
             double main_gbps = 0.0, peer_gbps = 0.0;
             peer_bandwidths(l, main_gbps, peer_gbps);
             stripe_share = core::policy::peer_stripe_share(main_gbps, peer_gbps, uniform);
@@ -111,7 +118,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r, stripe_share)) {
+            switch (core::policy::place_of_rank(homes_l, homes_l.main > 0 ? 0 : (int) base_n(l), r, stripe_share)) {
                 case core::policy::Place::Main: {
                     int32_t slot = -1;
                     if (base_cap_.empty()) {
@@ -215,6 +222,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 tiered_bytes += plan_l.total_bytes;
                 const int64_t same_room = (int64_t) (plan_l.total_bytes / s_.layers[(size_t) l].blob_bytes);
                 uniform_experts += std::max<int64_t>(0, same_room - (ram_moves() ? 1 : 0));
+            } else if (s_.peer_layers > 0 && homes_.peer && peer_for(l)) {
+                // The main-only tail can raise cover_. Do not charge its extra RAM homes on every peer layer.
+                auto& off = place_off_[(size_t) l];
+                const int places = homes_.ram + (ram_moves() ? 1 : 0);
+                for (int i = 0; i <= places; ++i) off.push_back((uint64_t) i * s_.layers[(size_t) l].blob_bytes);
+                if (ram_moves()) free_places_[(size_t) l].push_back(homes_.ram);
             } else if (ram_moves()) {
                 free_places_[(size_t) l].push_back(cover_);
             }
@@ -289,7 +302,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ++backing_epoch_;
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
-    const int experts_file = plan.file_fd(s_.fd);
+    const int experts_file = s_.fd >= 0 ? plan.file_fd(s_.fd) : plan.file(s_.path);
     if (beside)
         ram_backing_ = std::thread([this, layers, back, main_device] {
             const bool current = cudaSetDevice(main_device) == cudaSuccess;
@@ -635,9 +648,8 @@ bool ExpertTier::land_ram(std::string& err) {
             return false;
         }
     }
-    // Drop the experts' file pages on small ranges or when memory is tight; keep them cached when plenty of RAM remains free.
-    if (!should_keep_page_cache(s_.range.size()))
-        platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
+    // what the load left in the page cache goes
+    if (s_.fd >= 0) platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
     for (int l = 0; l < n_layers_; ++l) loaded_bytes += held_bytes(l);

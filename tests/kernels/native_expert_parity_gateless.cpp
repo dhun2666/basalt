@@ -253,6 +253,566 @@ int check_gateless(cudaStream_t s) {
     return failures;
 }
 
+// Multi-group Flash test experts: the base expert with every nonzero down E8M0 exponent decremented by `dec`,
+// i.e. its down weights exactly scaled by 2^-dec. Up rows, codes and zero-scale blocks are unchanged; false
+// unless every nonzero scale stays finite and nonzero.
+bool flash_down_exponents(const cpu::NativeFmt& f, const std::vector<uint8_t>& base, int dec,
+                          std::vector<uint8_t>& out) {
+    const size_t down_bytes = (size_t) f.n_embd * f.d_row;
+    if (dec < 0 || base.size() != f.bytes || f.d_row % 17 != 0 || f.down_off > base.size() ||
+        down_bytes > base.size() - f.down_off)
+        return false;
+    out = base;
+    for (size_t off = f.down_off; off < f.down_off + down_bytes; off += 17) {
+        const uint8_t e = base[off];
+        if (e == 0) continue;   // zero block stays zero
+        if (e == 255 || e <= dec) return false;
+        out[off] = (uint8_t) (e - dec);
+    }
+    return true;
+}
+
+// --flash-mxfp4 only: every reference, CPU and device output must be finite before it is reduced, printed or
+// compared. Identical NaN payloads would pass memcmp, and std::max/rel silently drop NaN.
+bool flash_finite(const float* v, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        if (!std::isfinite(v[i])) return false;
+    return true;
+}
+bool flash_finite(const std::vector<float>& v) { return flash_finite(v.data(), v.size()); }
+bool flash_finite(const std::vector<double>& v) {
+    for (double x : v)
+        if (!std::isfinite(x)) return false;
+    return true;
+}
+bool flash_rel(const std::vector<float>& a, const std::vector<float>& b, double& out) {
+    if (!flash_finite(a) || !flash_finite(b)) {
+        out = std::nan("");
+        return false;
+    }
+    out = rel(a, b);
+    if (!std::isfinite(out)) {
+        out = std::nan("");
+        return false;
+    }
+    return true;
+}
+
+// Whether `got` is `base` scaled by 2^-group: bitwise when `tol == 0` (row-major), otherwise within `tol`
+// of the largest base output (column-major's different summation order).  Nonfinite values fail before
+// memcmp or the tolerance test, so matching NaN/Inf payloads cannot pass.
+bool flash_group_row(const float* got, const float* base, int64_t n, int group, double tol, double scale) {
+    const float gs = std::ldexp(1.0f, -group);
+    if (!std::isfinite(gs) || !std::isfinite(tol) || !std::isfinite(scale)) return false;
+    const double lim = tol * scale;
+    if (tol != 0.0 && !std::isfinite(lim)) return false;
+    for (int64_t i = 0; i < n; ++i) {
+        const float want = base[i] * gs;
+        if (!std::isfinite(base[i]) || !std::isfinite(got[i]) || !std::isfinite(want)) return false;
+        if (tol == 0.0) {
+            if (std::memcmp(&got[i], &want, sizeof(float)) != 0) return false;
+        } else if (!(std::fabs((double) got[i] - (double) want) <= lim)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Mistral-5-Flash 422B's routed expert: GGML MXFP4 up and down, gateless squared-ReLU with cap 16, n_latent 1536,
+// n_ff_exp 7168, 5,849,088 B per projection (11,698,176 B a blob).  Three ways, as check_gateless: the float reference
+// over ggml's dequantized rows, the CPU tier (native_fmt_gateless) and the GPU's grouped kernel with q8_1 activations.
+// At this width the GPU dispatch is the cp.async MXFP4 gate/up for a multi-group window (n_embd 1536 is whole 512-value
+// slices), the generic gate/up for a single group, relu2_q8_1 + the generic MXFP4 down, and the column-major sparse down
+// when sparse_down is enabled.  No microbenchmarks run here.
+int check_flash_mxfp4(cudaStream_t s) {
+    constexpr int64_t FH = 1536, FF = 7168;
+    constexpr size_t kMatrixBytes = 5849088;   // 7168 * 816 == 1536 * 3808
+    constexpr float cap = 16.f;
+    constexpr int kGroups = 4, kPerGroup = 2, kCapEntries = kGroups * kPerGroup;
+    const int t39 = GGML_TYPE_MXFP4;
+    int failures = 0;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(t39, t39, FH, FF, f, err)) {
+        std::printf("flash mxfp4: %s\n", err.c_str());
+        return 1;
+    }
+    cpu::native_fmt_gateless(f, cap);
+    auto L = basalt::kernels::native_expert_layout(t39, t39, FH, FF);
+    basalt::kernels::native_expert_gateless(L, cap);
+    if (!basalt::kernels::native_expert_supported(t39, t39, FH, FF)) {
+        std::printf("flash mxfp4: the GPU expert kernels do not take %lld x %lld\n", (long long) FH, (long long) FF);
+        return 1;
+    }
+    if (f.up_off != 0 || L.up_off != 0 || f.up_row != 816 || L.up_row != f.up_row || f.d_row != 3808 ||
+        L.d_row != f.d_row || f.down_off != kMatrixBytes || L.down_off != f.down_off || f.bytes != 2 * kMatrixBytes ||
+        L.bytes != f.bytes) {
+        std::printf("flash mxfp4: CPU layout (up %zu @ %zu, down %zu @ %zu, %zu B) and GPU layout (up %zu @ %zu, down "
+                    "%zu @ %zu, %zu B) do not match 1536 x 7168 with %zu B a projection\n", f.up_row, f.up_off, f.d_row,
+                    f.down_off, f.bytes, L.up_row, L.up_off, L.d_row, L.down_off, L.bytes, kMatrixBytes);
+        return 1;
+    }
+    // the blob: random rows quantized by ggml, [up FF x FH | down FH x FF]
+    std::mt19937 rng(5);
+    std::normal_distribution<float> nd(0.f, 0.05f);
+    std::vector<uint8_t> blob(f.bytes);
+    const auto* tf = ggml_get_type_traits((ggml_type) t39);
+    if (tf == nullptr || tf->from_float_ref == nullptr || tf->to_float == nullptr) {
+        std::printf("flash mxfp4: no MXFP4 ggml traits\n");
+        return 1;
+    }
+    std::vector<float> U((size_t) FF * FH), D((size_t) FH * FF), row((size_t) std::max(FH, FF));
+    for (int64_t r = 0; r < FF; ++r) {
+        for (int64_t i = 0; i < FH; ++i) row[(size_t) i] = nd(rng);
+        tf->from_float_ref(row.data(), blob.data() + f.up_off + (size_t) r * f.up_row, FH);
+        tf->to_float(blob.data() + f.up_off + (size_t) r * f.up_row, U.data() + (size_t) r * FH, FH);
+    }
+    for (int64_t r = 0; r < FH; ++r) {
+        for (int64_t i = 0; i < FF; ++i) row[(size_t) i] = nd(rng);
+        tf->from_float_ref(row.data(), blob.data() + f.down_off + (size_t) r * f.d_row, FF);
+        tf->to_float(blob.data() + f.down_off + (size_t) r * f.d_row, D.data() + (size_t) r * FF, FF);
+    }
+    std::normal_distribution<float> xd(0.f, 8.f);   // wide enough that the cap bites on some rows
+    std::vector<float> x((size_t) NT * FH);
+    for (auto& v : x) v = xd(rng);
+    // Four genuinely distinct experts for the multi-group decode checks: the same up rows and down codes with every
+    // nonzero down E8M0 exponent decremented by the group index, so group g's down output is 2^-g times the base's.
+    std::vector<std::vector<uint8_t>> mg_blob(kGroups);
+    for (int g = 0; g < kGroups; ++g) {
+        if (!flash_down_exponents(f, blob, g, mg_blob[g])) {
+            std::printf("flash mxfp4: cannot derive down scale exponent decrement %d\n", g);
+            return 1;
+        }
+        if (g > 0 && mg_blob[g] == blob) {
+            std::printf("flash mxfp4: down scale decrement %d did not change the blob\n", g);
+            return 1;
+        }
+    }
+    // (a) the float reference
+    std::vector<float> ref((size_t) NT * FH), got_c((size_t) NT * FH), got_g((size_t) NT * FH);
+    std::vector<double> full(ref.size());
+    int capped = 0;
+    for (int k = 0; k < NT; ++k) {
+        std::vector<double> h((size_t) FF);
+        for (int64_t r = 0; r < FF; ++r) {
+            double u = 0;
+            const float* ur = U.data() + (size_t) r * FH;
+            for (int64_t i = 0; i < FH; ++i) u += (double) ur[i] * x[(size_t) k * FH + i];
+            capped += std::fabs(u) > cap;
+            const double v = std::max(cap * std::tanh(u / cap), 0.0);
+            h[(size_t) r] = v * v;
+        }
+        for (int64_t r = 0; r < FH; ++r) {
+            double o = 0;
+            const float* dr = D.data() + (size_t) r * FF;
+            for (int64_t i = 0; i < FF; ++i) o += (double) dr[i] * h[(size_t) i];
+            full[(size_t) k * FH + r] = o;
+            ref[(size_t) k * FH + r] = (float) o;
+        }
+    }
+    const bool ref_finite = flash_finite(ref) && flash_finite(full);
+    if (!ref_finite) {
+        std::printf("flash mxfp4: nonfinite float reference output\n");
+        ++failures;
+    }
+    // (b) the CPU tier
+    {
+        std::vector<std::vector<uint8_t>> act(NT, std::vector<uint8_t>(cpu::kNativeActBytes));
+        std::vector<std::vector<uint8_t>> hq(NT, std::vector<uint8_t>(cpu::kNativeHBytes));
+        std::vector<std::vector<float>> ff(NT, std::vector<float>(FF));
+        const void* a[NT];
+        float* fp[NT];
+        const void* hp[NT];
+        float* op[NT];
+        for (int k = 0; k < NT; ++k) {
+            cpu::native_quant_act(f, x.data() + (size_t) k * FH, act[k].data());
+            a[k] = act[k].data();
+            fp[k] = ff[k].data();
+        }
+        // A valid down view of the same up rows, as native_gu_rows makes internally: native_fmt(39, 39, 7168, 1536)
+        // would refuse the reversed geometry because a 7168-wide Q8_0 activation (7616 B) exceeds kNativeActBytes.
+        cpu::NativeFmt up = f;
+        up.relu2_cap = 0.f;
+        up.d_type = f.up_type;
+        up.d_act = f.gu_act;
+        up.d_row = f.up_row;
+        up.down_off = f.up_off;
+        up.n_ff = up.n_ffk = f.n_embd;
+        up.n_embd = f.n_ff;
+        up.tail = 0;
+        if (up.d_row != f.up_row || up.n_embd != FF || up.n_ff != FH) {
+            std::printf("flash mxfp4: bad up down-view (%zu, %lld x %lld)\n", up.d_row, (long long) up.n_embd,
+                        (long long) up.n_ff);
+            return 1;
+        }
+        std::vector<float> raw((size_t) FF);
+        float* rp[1] = {raw.data()};
+        size_t split_diff = 0;
+        bool cpu_finite = true;
+        for (int n = 1; n <= NT; ++n) {
+            cpu::native_gu_rows(f, blob.data(), a, n, fp, 0, 211);
+            cpu::native_gu_rows(f, blob.data(), a, n, fp, 211, (int) FF);
+            for (int k = 0; k < n; ++k) {
+                cpu::native_down_rows(up, blob.data(), a + k, 1, rp, 0, (int) FF);
+                const bool raw_finite = flash_finite(raw.data(), raw.size());
+                for (float& u : raw) {
+                    const float v = std::max(cap * std::tanh(u / cap), 0.f);
+                    u = v * v;
+                }
+                const bool fp_finite = flash_finite(fp[k], (size_t) FF);
+                if (!raw_finite || !fp_finite) cpu_finite = false;
+                if (raw_finite && fp_finite &&
+                    std::memcmp(fp[k], raw.data(), (size_t) FF * sizeof(float)) != 0)
+                    ++split_diff;
+            }
+        }
+        if (split_diff) {
+            std::printf("flash mxfp4: native_gu_rows differs from the down view in %zu (n, token) rows\n", split_diff);
+            ++failures;
+        }
+        if (!cpu_finite) {
+            std::printf("flash mxfp4 cpu: nonfinite intermediate output\n");
+            ++failures;
+        }
+        for (int k = 0; k < NT; ++k) {
+            cpu::native_quant_h(f, ff[k].data(), hq[k].data());
+            hp[k] = hq[k].data();
+            op[k] = got_c.data() + (size_t) k * FH;
+        }
+        cpu::native_down_rows(f, blob.data(), hp, NT, op, 0, (int) FH);
+        std::vector<float> one((size_t) FH);
+        size_t differ = 0;
+        bool cpu_out_finite = flash_finite(got_c);
+        for (int k = 0; k < NT; ++k) {
+            const void* h1[1] = {hp[k]};
+            float* o1[1] = {one.data()};
+            cpu::native_down_rows(f, blob.data(), h1, 1, o1, 0, (int) FH);
+            const bool one_finite = flash_finite(one);
+            const bool row_finite = flash_finite(got_c.data() + (size_t) k * FH, (size_t) FH);
+            if (!one_finite || !row_finite) cpu_out_finite = false;
+            if (one_finite && row_finite &&
+                std::memcmp(one.data(), got_c.data() + (size_t) k * FH, (size_t) FH * 4) != 0)
+                ++differ;
+        }
+        if (!cpu_out_finite) {
+            std::printf("flash mxfp4 cpu: nonfinite output\n");
+            ++failures;
+        }
+        double r = std::nan("");
+        const bool r_ok = flash_rel(got_c, ref, r);
+        std::printf("flash mxfp4 cpu %lldx%lld: rel %.2e vs float (%d of %lld inner values past the cap); a token "
+                    "alone: %s\n", (long long) FH, (long long) FF, r, capped, (long long) (NT * FF),
+                    differ ? "MISMATCH" : "bitwise equal");
+        if (!r_ok || !(r <= 2e-2) || differ) ++failures;
+    }
+    // (c) the GPU: one group holding the NT entries, then each entry alone
+    {
+        constexpr int group = 8;
+        constexpr int cap = 16;
+        void *dblob, *dx, *dxq, *dscr;
+        float* dout;
+        unsigned long long* dptr;
+        int32_t *dstart, *dn, *ddst, *dtok;
+        cudaMalloc(&dblob, blob.size());
+        cudaMalloc(&dx, x.size() * 4);
+        cudaMalloc(&dxq, (size_t) NT * FH / 32 * 36);
+        cudaMalloc(&dscr, basalt::kernels::native_expert_scratch_bytes(cap, FF));
+        cudaMalloc((void**) &dout, (size_t) cap * FH * 4);
+        cudaMalloc((void**) &dptr, (size_t) kGroups * 8);
+        cudaMalloc((void**) &dstart, (kGroups + 1) * 4);
+        cudaMalloc((void**) &dn, 4);
+        cudaMalloc((void**) &ddst, cap * 4);
+        cudaMalloc((void**) &dtok, cap * 4);
+        cudaMemcpy(dblob, blob.data(), blob.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        if (basalt::kernels::native_expert_act_bytes(f) != (size_t) FH / 32 * 36) {
+            std::printf("flash mxfp4: q8_1 activation row is %zu B, expected %zu\n",
+                        basalt::kernels::native_expert_act_bytes(f), (size_t) FH / 32 * 36);
+            ++failures;
+        }
+        const unsigned long long p = (unsigned long long) dblob;
+        const int32_t st[2] = {0, NT}, one = 1, idx[NT] = {0, 1, 2};
+        cudaMemcpy(dptr, &p, 8, cudaMemcpyHostToDevice);
+        cudaMemcpy(dstart, st, 8, cudaMemcpyHostToDevice);
+        cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(ddst, idx, NT * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dtok, idx, NT * 4, cudaMemcpyHostToDevice);
+        basalt::kernels::quantize_q8_1_rows((const float*) dx, NT, FH, dxq, s);
+        basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, NT, dxq, dscr, dout, s);
+        cudaStreamSynchronize(s);
+        cudaMemcpy(got_g.data(), dout, got_g.size() * 4, cudaMemcpyDeviceToHost);
+        bool same = true;
+        std::vector<float> alone((size_t) FH);
+        const bool got_g_finite = flash_finite(got_g);
+        bool gpu_finite = got_g_finite;
+        for (int k = 0; k < NT; ++k) {
+            const int32_t w1[2] = {0, 1};
+            cudaMemcpy(dstart, w1, 8, cudaMemcpyHostToDevice);
+            cudaMemcpy(dtok, idx + k, 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(ddst, idx, 4, cudaMemcpyHostToDevice);
+            basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, 1, dxq, dscr, dout, s);
+            cudaStreamSynchronize(s);
+            cudaMemcpy(alone.data(), dout, (size_t) FH * 4, cudaMemcpyDeviceToHost);
+            const bool alone_finite = flash_finite(alone);
+            const bool row_finite = flash_finite(got_g.data() + (size_t) k * FH, (size_t) FH);
+            if (!alone_finite || !row_finite) gpu_finite = false;
+            same = same && alone_finite && row_finite &&
+                   std::memcmp(alone.data(), got_g.data() + (size_t) k * FH, (size_t) FH * 4) == 0;
+        }
+        // Reuse the same tokens in a larger group. Every tile and partial tail must produce the bits of a token run
+        // alone, including in destination order.
+        int32_t tok[group], dst[group];
+        std::vector<float> many((size_t) group * FH);
+        for (int n = 2; n <= group; ++n) {
+            for (int i = 0; i < n; ++i) {
+                tok[i] = i % NT;
+                dst[i] = n - 1 - i;
+            }
+            const int32_t span[2] = {0, n};
+            cudaMemcpy(dstart, span, sizeof(span), cudaMemcpyHostToDevice);
+            cudaMemcpy(dtok, tok, n * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(ddst, dst, n * 4, cudaMemcpyHostToDevice);
+            basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, n, dxq, dscr, dout, s);
+            if (cudaStreamSynchronize(s) != cudaSuccess ||
+                cudaMemcpy(many.data(), dout, (size_t) n * FH * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                ++failures;
+                continue;
+            }
+            const bool many_finite = flash_finite(many.data(), (size_t) n * FH);
+            if (!many_finite) gpu_finite = false;
+            for (int i = 0; i < n; ++i) {
+                const bool row_finite = flash_finite(&got_g[(size_t) tok[i] * FH], (size_t) FH);
+                if (!row_finite) gpu_finite = false;
+                if (!many_finite || !row_finite ||
+                    std::memcmp(&many[(size_t) dst[i] * FH], &got_g[(size_t) tok[i] * FH], (size_t) FH * 4) != 0)
+                    ++failures;
+            }
+        }
+        double max_abs = 0., max_rel = 0.;
+        size_t worst = 0;
+        const bool gpu_fp64_finite = got_g_finite && ref_finite && flash_finite(full);
+        if (gpu_fp64_finite) {
+            for (size_t i = 0; i < full.size(); ++i) {
+                const double err = std::abs(got_g[i] - full[i]);
+                max_abs = std::max(max_abs, err);
+                if (full[i] != 0. && err / std::abs(full[i]) > max_rel) {
+                    max_rel = err / std::abs(full[i]);
+                    worst = i;
+                }
+            }
+        } else {
+            max_abs = max_rel = std::nan("");
+        }
+        if (!std::isfinite(max_abs) || !std::isfinite(max_rel)) {
+            max_abs = max_rel = std::nan("");
+            gpu_finite = false;
+            std::printf("flash mxfp4 gpu vs FP64: nonfinite output or error\n");
+        }
+        std::printf("flash mxfp4 gpu vs FP64: max abs %.3e, max relative %.3e (%.6g vs %.6g)\n", max_abs, max_rel,
+                    got_g[worst], full[worst]);
+        double r = std::nan(""), r_cpu = std::nan("");
+        const bool r_ok = flash_rel(got_g, ref, r);
+        const bool r_cpu_ok = flash_rel(got_g, got_c, r_cpu);
+        if (!r_ok || !r_cpu_ok) gpu_finite = false;
+        std::printf("flash mxfp4 gpu: rel %.2e vs float, %.2e vs the CPU; a token alone: %s\n", r, r_cpu,
+                    same ? "bitwise equal" : "MISMATCH");
+        if (!r_ok || !r_cpu_ok || !(r <= 2e-2) || !same || cudaGetLastError() != cudaSuccess) ++failures;
+        // Grouped decode shape of a multi-group window (4 groups x 2 entries): cap_groups 4 / cap_entries 8 selects the
+        // cp.async MXFP4 gate/up kernel, whose bits must match each group's distinct expert (down exponents 0..3,
+        // exactly 2^-g the base rows) in destination order.
+        {
+            bool mg_same = true;
+            void* dblob_g[kGroups] = {};
+            dblob_g[0] = dblob;
+            std::vector<unsigned long long> gp(kGroups);
+            for (int g = 0; g < kGroups; ++g) {
+                if (g > 0 && (cudaMalloc(&dblob_g[g], mg_blob[g].size()) != cudaSuccess ||
+                              cudaMemcpy(dblob_g[g], mg_blob[g].data(), mg_blob[g].size(), cudaMemcpyHostToDevice) !=
+                                  cudaSuccess)) {
+                    mg_same = false;
+                    break;
+                }
+                gp[g] = (unsigned long long) dblob_g[g];
+            }
+            if (mg_same) {
+                const int32_t gstart[kGroups + 1] = {0, 2, 4, 6, 8};
+                const int32_t gng = kGroups;
+                const int32_t gtok[kCapEntries] = {0, 1, 2, 0, 1, 2, 0, 1};
+                const int32_t gdst[kCapEntries] = {7, 6, 5, 4, 3, 2, 1, 0};
+                cudaMemcpy(dptr, gp.data(), gp.size() * 8, cudaMemcpyHostToDevice);
+                cudaMemcpy(dstart, gstart, sizeof(gstart), cudaMemcpyHostToDevice);
+                cudaMemcpy(dn, &gng, 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(ddst, gdst, sizeof(gdst), cudaMemcpyHostToDevice);
+                cudaMemcpy(dtok, gtok, sizeof(gtok), cudaMemcpyHostToDevice);
+                basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, kGroups, kCapEntries, dxq,
+                                                       dscr, dout, s);
+                if (cudaStreamSynchronize(s) != cudaSuccess ||
+                    cudaMemcpy(many.data(), dout, (size_t) kCapEntries * FH * 4, cudaMemcpyDeviceToHost) !=
+                        cudaSuccess) {
+                    mg_same = false;
+                } else if (!flash_finite(many.data(), (size_t) kCapEntries * FH) || !got_g_finite) {
+                    mg_same = false;
+                } else {
+                    for (int e = 0; e < kCapEntries; ++e)
+                        if (!flash_group_row(&many[(size_t) gdst[e] * FH], &got_g[(size_t) gtok[e] * FH], FH,
+                                             e / kPerGroup, 0.0, 0.0)) {
+                            mg_same = false;
+                            break;
+                        }
+                }
+            }
+            for (int g = 1; g < kGroups; ++g) cudaFree(dblob_g[g]);
+            std::printf("flash mxfp4 gpu grouped decode %d groups x %d entries (distinct down scales 2^-g): %s\n",
+                        kGroups, kPerGroup, mg_same ? "bitwise equal" : "MISMATCH");
+            if (!mg_same) ++failures;
+        }
+        // The column-major sparse W_down (L.colmajor_down): Mistral 5's AVX-512 host tier enables it for Flash
+        // (mxfp4_sparse_down_fits(1536, 7168)); check it at this geometry against the row-major bits and the reference.
+        if (cpu::mxfp4_sparse_down_fits((int) FH, (int) FF)) {
+            std::vector<uint8_t> blob_c = mg_blob[0];
+            const std::vector<uint8_t> dc =
+                permute_down_colmajor_ref(mg_blob[0].data() + f.down_off, (int) FH, (int) FF);
+            std::memcpy(blob_c.data() + f.down_off, dc.data(), dc.size());
+            if (cpu::cpu_avx512_ok()) {
+                std::vector<uint8_t> cpu_c(mg_blob[0].begin() + (long) f.down_off,
+                                           mg_blob[0].begin() + (long) f.down_off + (long) dc.size());
+                cpu::mxfp4_permute_down_colmajor(cpu_c.data(), (int) FH, (int) FF);
+                if (cpu_c != dc) {
+                    std::printf("flash mxfp4: the test's down permute and the CPU tier's disagree\n");
+                    ++failures;
+                }
+            }
+            void* dblob_c = nullptr;
+            if (cudaMalloc(&dblob_c, blob_c.size()) != cudaSuccess) {
+                ++failures;
+            } else {
+                cudaMemcpy(dblob_c, blob_c.data(), blob_c.size(), cudaMemcpyHostToDevice);
+                // Distinct column-major blobs for the other three groups, each permuted from its own scaled
+                // row-major down matrix.
+                void* dblob_cg[kGroups] = {};
+                dblob_cg[0] = dblob_c;
+                bool cg_all = true;
+                for (int g = 1; g < kGroups; ++g) {
+                    std::vector<uint8_t> cbuf = mg_blob[g];
+                    const std::vector<uint8_t> dcg =
+                        permute_down_colmajor_ref(mg_blob[g].data() + f.down_off, (int) FH, (int) FF);
+                    std::memcpy(cbuf.data() + f.down_off, dcg.data(), dcg.size());
+                    if (cudaMalloc(&dblob_cg[g], cbuf.size()) != cudaSuccess ||
+                        cudaMemcpy(dblob_cg[g], cbuf.data(), cbuf.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+                        cg_all = false;
+                        ++failures;
+                        break;
+                    }
+                }
+                auto Lc = L;
+                Lc.colmajor_down = true;
+                const unsigned long long pc = (unsigned long long) dblob_c;
+                cudaMemcpy(dptr, &pc, 8, cudaMemcpyHostToDevice);
+                cudaMemcpy(dstart, st, 8, cudaMemcpyHostToDevice);
+                cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(ddst, idx, NT * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(dtok, idx, NT * 4, cudaMemcpyHostToDevice);
+                std::vector<float> got_cm((size_t) NT * FH);
+                basalt::kernels::native_expert_grouped(Lc, dptr, dstart, dn, ddst, dtok, 1, NT, dxq, dscr, dout, s);
+                if (cudaStreamSynchronize(s) != cudaSuccess ||
+                    cudaMemcpy(got_cm.data(), dout, got_cm.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) ++failures;
+                bool cm_finite = got_g_finite && flash_finite(got_cm);
+                double scale = 1e-30, worst_cm = 0;
+                if (cm_finite) {
+                    for (float v : got_g) scale = std::max(scale, (double) std::fabs(v));
+                    for (size_t i = 0; i < got_cm.size(); ++i) {
+                        const double d = (double) got_cm[i] - got_g[i];
+                        if (!std::isfinite(d)) {
+                            cm_finite = false;
+                            break;
+                        }
+                        worst_cm = std::max(worst_cm, std::fabs(d));
+                    }
+                }
+                if (!cm_finite) scale = worst_cm = std::nan("");
+                double r_cm = std::nan("");
+                const bool r_cm_ok = flash_rel(got_cm, ref, r_cm);
+                if (!r_cm_ok) cm_finite = false;
+                bool cm_alone = true;
+                std::vector<float> one_row((size_t) FH);
+                for (int k = 0; k < NT; ++k) {
+                    const int32_t w1[2] = {0, 1};
+                    cudaMemcpy(dstart, w1, 8, cudaMemcpyHostToDevice);
+                    cudaMemcpy(dtok, idx + k, 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(ddst, idx, 4, cudaMemcpyHostToDevice);
+                    basalt::kernels::native_expert_grouped(Lc, dptr, dstart, dn, ddst, dtok, 1, 1, dxq, dscr, dout, s);
+                    if (cudaStreamSynchronize(s) != cudaSuccess ||
+                        cudaMemcpy(one_row.data(), dout, (size_t) FH * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        cm_alone = false;
+                        break;
+                    }
+                    const bool one_finite = flash_finite(one_row);
+                    const bool row_finite = flash_finite(got_cm.data() + (size_t) k * FH, (size_t) FH);
+                    if (!one_finite || !row_finite) {
+                        cm_finite = false;
+                        cm_alone = false;
+                        break;
+                    }
+                    if (std::memcmp(one_row.data(), got_cm.data() + (size_t) k * FH, (size_t) FH * 4) != 0)
+                        cm_alone = false;
+                }
+                std::printf("flash mxfp4 gpu column-major sparse down: %.2e of the largest output vs row-major, %.2e "
+                            "relative vs float; a token alone: %s\n", worst_cm / scale, r_cm,
+                            cm_alone ? "bitwise equal" : "MISMATCH");
+                if (!cm_finite || !r_cm_ok || !std::isfinite(scale) || !std::isfinite(worst_cm) ||
+                    !(worst_cm / scale <= 1e-5) || !(r_cm <= 2e-2) || !cm_alone)
+                    ++failures;
+                // Multi-group column-major call against the row-major per-token rows scaled per group.
+                bool cm_mg = cg_all;
+                if (cg_all) {
+                    std::vector<unsigned long long> gp(kGroups);
+                    for (int g = 0; g < kGroups; ++g) gp[g] = (unsigned long long) dblob_cg[g];
+                    const int32_t gstart[kGroups + 1] = {0, 2, 4, 6, 8};
+                    const int32_t gng = kGroups;
+                    const int32_t gtok[kCapEntries] = {0, 1, 2, 0, 1, 2, 0, 1};
+                    const int32_t gdst[kCapEntries] = {7, 6, 5, 4, 3, 2, 1, 0};
+                    cudaMemcpy(dptr, gp.data(), gp.size() * 8, cudaMemcpyHostToDevice);
+                    cudaMemcpy(dstart, gstart, sizeof(gstart), cudaMemcpyHostToDevice);
+                    cudaMemcpy(dn, &gng, 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(ddst, gdst, sizeof(gdst), cudaMemcpyHostToDevice);
+                    cudaMemcpy(dtok, gtok, sizeof(gtok), cudaMemcpyHostToDevice);
+                    basalt::kernels::native_expert_grouped(Lc, dptr, dstart, dn, ddst, dtok, kGroups, kCapEntries, dxq,
+                                                           dscr, dout, s);
+                    if (cudaStreamSynchronize(s) != cudaSuccess ||
+                        cudaMemcpy(many.data(), dout, (size_t) kCapEntries * FH * 4, cudaMemcpyDeviceToHost) !=
+                            cudaSuccess) {
+                        cm_mg = false;
+                    } else if (!flash_finite(many.data(), (size_t) kCapEntries * FH) || !got_g_finite) {
+                        cm_mg = false;
+                    } else {
+                        cm_mg = true;
+                        for (int e = 0; e < kCapEntries; ++e)
+                            if (!flash_group_row(&many[(size_t) gdst[e] * FH], &got_g[(size_t) gtok[e] * FH], FH,
+                                                 e / kPerGroup, 1e-5, scale)) {
+                                cm_mg = false;
+                                break;
+                            }
+                    }
+                }
+                std::printf("flash mxfp4 gpu grouped decode %d groups x %d entries, column-major sparse down "
+                            "(distinct down scales 2^-g): %s\n",
+                            kGroups, kPerGroup, cm_mg ? "within 1e-5 of row-major" : "MISMATCH");
+                if (!cm_mg) ++failures;
+                for (void* q : dblob_cg) cudaFree(q);
+            }
+        }
+        if (cudaGetLastError() != cudaSuccess) ++failures;
+        if (!gpu_finite) {
+            std::printf("flash mxfp4 gpu: nonfinite output\n");
+            ++failures;
+        }
+        for (void* q : {dblob, dx, dxq, dscr, (void*) dout, (void*) dptr, (void*) dstart, (void*) dn, (void*) ddst,
+                        (void*) dtok})
+            cudaFree(q);
+    }
+    return failures;
+}
+
 // The gate/up half of the gateless MXFP4 expert (768 latent, 4,096 inner) over G groups of n entries, as a second card runs a decode
 // or batch window's share (--gu): us a call (gate/up + squared ReLU alone, and all phases) over rotating cold blobs with the fused
 // up + squared ReLU kernel off and on, and whether the rows are the same bits.

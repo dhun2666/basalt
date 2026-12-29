@@ -184,6 +184,7 @@ struct TierPeers {
     std::vector<CardRoom> rooms;
     uint64_t keep = 0, reserve = 0;
     std::vector<uint64_t> reserves;
+    int block_limit = 0, peer_layers = 0;   ///< Same optional ceiling and target-layer prefix as ExpertTierSpec.
 };
 
 /// The main card of an expert-tier start once its weights, KV and workspace are counted in `c`: the tier's placement

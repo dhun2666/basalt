@@ -81,7 +81,7 @@ bool Tokenizer::encode_proposal(std::string_view text, std::vector<int32_t>& out
     return start == text.size();
 }
 
-bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out, std::string& err) {
+bool Tokenizer::merge_piece_with(const uint8_t* p, size_t n, MergeScratch& sc, std::vector<int32_t>& out, std::string& err) const {
     if (!whole_.empty()) {   // ignore_merges: a piece that is an entry is that token
         const int32_t id = whole_.find(std::string_view((const char*) p, n), raw_);
         if (id >= 0) { out.push_back(id); return true; }
@@ -126,16 +126,16 @@ bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& ou
             merge_scan(sym, count, out);
             return true;
         }
-        sym_.resize(n);
-        int32_t* dst = sym_.data();
+        sc.sym.resize(n);
+        int32_t* dst = sc.sym.data();
         size_t count = 0;
         decode_spm([&](int32_t id) { dst[count++] = id; });
-        sym_.resize(count);
+        sc.sym.resize(count);
         n = count;
         if (n == 0) return true;
-        if (n == 1) { out.push_back(sym_[0]); return true; }
+        if (n == 1) { out.push_back(sc.sym[0]); return true; }
         if (n <= kScanMaxSymbols) {
-            merge_scan(sym_.data(), n, out);
+            merge_scan(sc.sym.data(), n, out);
             return true;
         }
     } else {
@@ -156,55 +156,66 @@ bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& ou
             return true;
         }
 
-        sym_.resize(n);
+        sc.sym.resize(n);
         for (size_t i = 0; i < n; ++i) {
             const int32_t id = byte_id_[p[i]];
             if (id < 0) { err = "a byte has no token in the vocabulary"; return false; }
-            sym_[i] = id;
+            sc.sym[i] = id;
         }
     }
     // a long piece: a linked list of symbols and a min-heap of (rank, position); a stale entry is skipped
     auto greater = [](const HeapItem& a, const HeapItem& b) { return a.rank != b.rank ? a.rank > b.rank : a.pos > b.pos; };
-    next_.resize(n);
-    prev_.resize(n);
-    dead_.assign(n, 0);
-    heap_.clear();
-    if (heap_.capacity() < n * 2) heap_.reserve(n * 2);
+    sc.next.resize(n);
+    sc.prev.resize(n);
+    sc.dead.assign(n, 0);
+    sc.heap.clear();
+    if (sc.heap.capacity() < n * 2) sc.heap.reserve(n * 2);
     for (size_t i = 0; i < n; ++i) {
-        next_[i] = (int32_t) i + 1 < (int32_t) n ? (int32_t) i + 1 : -1;
-        prev_[i] = (int32_t) i - 1;
+        sc.next[i] = (int32_t) i + 1 < (int32_t) n ? (int32_t) i + 1 : -1;
+        sc.prev[i] = (int32_t) i - 1;
     }
     for (size_t i = 0; i + 1 < n; ++i) {
         uint32_t r;
-        const int32_t res = find_merge(sym_[i], sym_[i + 1], r);
-        if (res >= 0) heap_.push_back({r, (uint32_t) i, sym_[i], sym_[i + 1], res});
+        const int32_t res = find_merge(sc.sym[i], sc.sym[i + 1], r);
+        if (res >= 0) sc.heap.push_back({r, (uint32_t) i, sc.sym[i], sc.sym[i + 1], res});
     }
-    std::make_heap(heap_.begin(), heap_.end(), greater);
-    while (!heap_.empty()) {
-        std::pop_heap(heap_.begin(), heap_.end(), greater);
-        const HeapItem it = heap_.back();
-        heap_.pop_back();
-        const int32_t i = (int32_t) it.pos, j = next_[(size_t) i];
-        if (dead_[(size_t) i] || sym_[(size_t) i] != it.left || j < 0 || sym_[(size_t) j] != it.right) continue;
-        sym_[(size_t) i] = it.result;
-        dead_[(size_t) j] = 1;
-        const int32_t k = next_[(size_t) j];
-        next_[(size_t) i] = k;
+    std::make_heap(sc.heap.begin(), sc.heap.end(), greater);
+    while (!sc.heap.empty()) {
+        std::pop_heap(sc.heap.begin(), sc.heap.end(), greater);
+        const HeapItem it = sc.heap.back();
+        sc.heap.pop_back();
+        const int32_t i = (int32_t) it.pos, j = sc.next[(size_t) i];
+        if (sc.dead[(size_t) i] || sc.sym[(size_t) i] != it.left || j < 0 || sc.sym[(size_t) j] != it.right) continue;
+        sc.sym[(size_t) i] = it.result;
+        sc.dead[(size_t) j] = 1;
+        const int32_t k = sc.next[(size_t) j];
+        sc.next[(size_t) i] = k;
         uint32_t r;
         if (k >= 0) {
-            prev_[(size_t) k] = i;
-            const int32_t res = find_merge(sym_[(size_t) i], sym_[(size_t) k], r);
-            if (res >= 0) { heap_.push_back({r, (uint32_t) i, sym_[(size_t) i], sym_[(size_t) k], res}); std::push_heap(heap_.begin(), heap_.end(), greater); }
+            sc.prev[(size_t) k] = i;
+            const int32_t res = find_merge(sc.sym[(size_t) i], sc.sym[(size_t) k], r);
+            if (res >= 0) { sc.heap.push_back({r, (uint32_t) i, sc.sym[(size_t) i], sc.sym[(size_t) k], res}); std::push_heap(sc.heap.begin(), sc.heap.end(), greater); }
         }
-        const int32_t pv = prev_[(size_t) i];
+        const int32_t pv = sc.prev[(size_t) i];
         if (pv >= 0) {
-            const int32_t res = find_merge(sym_[(size_t) pv], sym_[(size_t) i], r);
-            if (res >= 0) { heap_.push_back({r, (uint32_t) pv, sym_[(size_t) pv], sym_[(size_t) i], res}); std::push_heap(heap_.begin(), heap_.end(), greater); }
+            const int32_t res = find_merge(sc.sym[(size_t) pv], sc.sym[(size_t) i], r);
+            if (res >= 0) { sc.heap.push_back({r, (uint32_t) pv, sc.sym[(size_t) pv], sc.sym[(size_t) i], res}); std::push_heap(sc.heap.begin(), sc.heap.end(), greater); }
         }
     }
     for (size_t i = 0; i < n; ++i)
-        if (!dead_[i]) out.push_back(sym_[i]);
+        if (!sc.dead[i]) out.push_back(sc.sym[i]);
     return true;
+}
+
+bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out, std::string& err) {
+    MergeScratch sc{std::move(sym_), std::move(next_), std::move(prev_), std::move(dead_), std::move(heap_)};
+    const bool ok = merge_piece_with(p, n, sc, out, err);
+    sym_ = std::move(sc.sym);
+    next_ = std::move(sc.next);
+    prev_ = std::move(sc.prev);
+    dead_ = std::move(sc.dead);
+    heap_ = std::move(sc.heap);
+    return ok;
 }
 
 }  // namespace basalt::program

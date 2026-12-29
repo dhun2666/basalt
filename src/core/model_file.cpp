@@ -65,6 +65,23 @@ bool pread_direct(const std::string& path, void* dst, uint64_t n, uint64_t off) 
     return ok;
 }
 
+// A header digest (`meta.base_sections[name].sha256`) is 32 bytes written as 64 hex digits.
+bool hex_sha256(const std::string& hex, uint8_t out[32]) {
+    if (hex.size() != 64) return false;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < 32; ++i) {
+        const int hi = nibble(hex[2 * i]), lo = nibble(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t) ((hi << 4) | lo);
+    }
+    return true;
+}
+
 }  // namespace
 
 bool read_range_at(const FileRange& r, uint64_t off, void* dst, uint64_t n, std::string& err) {
@@ -412,6 +429,7 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
         s.name.assign(e.name, strnlen(e.name, sizeof e.name));
         s.offset = e.offset;
         s.bytes = e.bytes;
+        std::memcpy(s.sha256, e.sha256, sizeof s.sha256);
         if (e.part >= n_parts) { err = path + ": section '" + s.name + "' names a part the pack does not have"; return false; }
         s.path = part_paths_[e.part];
         const uint64_t fb = part_bytes[e.part];
@@ -420,6 +438,49 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
             return false;
         }
         sections_.push_back(std::move(s));
+    }
+    if (find("meta") != nullptr) {
+        if (!load_meta(err)) return false;
+        if (const Json* bp = meta_.get("base_pack"); bp != nullptr && bp->is_string() && !bp->s.empty()) {
+            std::string bpath = bp->s;
+            if (bpath[0] != '/') {
+                const size_t slash = path.find_last_of("/\\");
+                const std::string dir = slash == std::string::npos ? "." : path.substr(0, slash);
+                bpath = dir + "/" + bpath;
+            }
+            ModelFile base;
+            if (!base.open(bpath, err, true)) {
+                err = path + ": base_pack (" + bpath + "): " + err;
+                return false;
+            }
+            const Json* bsecs = meta_.get("base_sections");
+            for (const Section& bs : base.sections()) {
+                if (find(bs.name) != nullptr) continue;
+                if (bsecs && bsecs->is_object()) {
+                    if (const Json* spec = bsecs->get(bs.name); spec && spec->is_object()) {
+                        if (const Json* want_b = spec->get("bytes"); want_b && want_b->type == Json::Type::Int && !want_b->neg) {
+                            if (bs.bytes != want_b->u64()) {
+                                err = path + ": base_pack section '" + bs.name + "' size mismatch";
+                                return false;
+                            }
+                        }
+                        // Check the base pack's header digest against the declared sha256 (no payload reread):
+                        // the Python reader validates the same pair (a missing key skips the check; any present
+                        // key must be a 64-hex digest matching the header).
+                        if (const Json* want_s = spec->get("sha256")) {
+                            uint8_t digest[32] = {};
+                            if (!want_s->is_string() || !hex_sha256(want_s->s, digest) ||
+                                std::memcmp(bs.sha256, digest, sizeof digest) != 0) {
+                                err = path + ": base_pack section '" + bs.name + "' sha256 mismatch";
+                                return false;
+                            }
+                        }
+                    }
+                }
+                sections_.push_back(bs);
+                pack_bytes_ += bs.bytes;
+            }
+        }
     }
     return true;
 }
@@ -522,8 +583,11 @@ bool ModelFile::register_gguf_view(std::string& err) const {
             }
         }
         if (sec->path != gg->path) {
-            err = path_ + ": tensor " + name + " is in another part than the gguf section";
-            return false;
+            ti.file_path = sec->path;
+            if (!platform::file_size(sec->path, ti.alt_file_size)) {
+                err = path_ + ": cannot stat shared section file " + sec->path;
+                return false;
+            }
         }
         if (off->u64() > sec->bytes) {
             err = path_ + ": tensor " + name + " runs past the end of its section";

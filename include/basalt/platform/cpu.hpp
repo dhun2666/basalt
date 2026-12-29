@@ -92,6 +92,23 @@ CoreClasses core_classes(const std::vector<int>& cpus, std::vector<long>& capaci
 /// Pins `th` to the listed logical processors. False on failure or where the OS does not expose per-set pinning.
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus);
 
+/// Pins the calling thread to the listed logical processors.
+bool pin_current_thread_to_cpus(const std::vector<int>& cpus);
+
+/// Records the process's initial allowed CPU set. Call once at start-up before the serving thread is pinned to the
+/// host core, so helper threads spawned later from that pinned thread can still derive their mask from the CPUs the
+/// process actually started with. Idempotent; Linux only (a no-op elsewhere).
+void capture_initial_affinity();
+
+/// The logical processors helper/auxiliary threads run on: the SMT siblings of the physical cores (CPUs 8..15 on an
+/// 8-core/16-thread Zen 5), intersected with the process's initial allowed CPU set, so a helper spawned from a
+/// host-core-pinned thread escapes that single CPU. When fewer than 16 logical CPUs are available (or no sibling is
+/// found), falls back to the initial allowed CPU set minus the host core. Empty where the OS gives no such mask.
+std::vector<int> helper_thread_cpus();
+
+/// Pins the calling thread to `helper_thread_cpus()`. False when the mask is empty or pinning is unsupported.
+bool pin_current_thread_to_helper_cpus();
+
 /// Reduce the calling thread's CPU scheduling priority for optional background work.
 bool lower_thread_priority();
 

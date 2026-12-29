@@ -64,8 +64,8 @@ std::vector<int32_t> cpu_topk_ref(const float* scores, int64_t n, int top_k) {
     return out;
 }
 
-void test_idx_scores_parity(cudaStream_t st) {
-    constexpr int kH = 4, kTop = 2048;
+void test_idx_scores_parity(cudaStream_t st, int kH = 4) {
+    constexpr int kTop = 2048;
     const int64_t n_keys = 4096;
     const int n_wide = 32;
     auto q_raw = rnd((size_t) n_wide * kH * kIdxDim, -2.f, 2.f, 101);
@@ -424,6 +424,12 @@ void test_idx_topk_parity(cudaStream_t st) {
         {"chunk_bin_5800_ties_r32", 32, 2048, 150000, 150000, 4, 0, false}, {"chunk_bin_6250_ties_r32", 32, 2048, 150000, 150000, 5, 0, false},
         {"chunk_exponential_partial_r32", 32, 2048, 150000, 90001, 9, 0, false}, {"chunk_exponential_unaligned3", 32, 2048, 150000, 149997, 9, 3, false},
         {"chunk_exponential_topk3000_r32", 32, 3000, 150000, 150000, 9, 0, false}, {"chunk_exponential_r16_400000", 16, 2048, 400000, 400000, 9, 0, false},
+        // Real peer verify buckets: keys_of rounds the last position up to a power of two.
+        // Exercise partial final chunks and threshold ties, not only full contiguous key sets.
+        {"flash_verify_partial_32k", 4, 2048, 32768, 29891, 11, 0, false},
+        {"flash_verify_ties_32k", 1, 2048, 32768, 30146, 2, 0, false},
+        {"flash_verify_cluster_128k", 4, 2048, 131072, 89601, 12, 0, false},
+        {"flash_verify_signed_128k", 1, 2048, 131072, 89687, 3, 0, false},
         {"chunk_boundary_tie_r16_400000", 16, 2048, 400000, 400000, 2, 0, false}, {"sampled_exactly_topk_r512", 512, 2048, 70000, 70000, 10, 0, false},
     };
     for (const Case& c : cases) {
@@ -594,7 +600,7 @@ void run_microbenches(cudaStream_t st) {
         cudaFree(p);
 }
 
-void test_attend_stress(cudaStream_t st) {
+void test_attend_stress(cudaStream_t st, bool flash_fp8) {
     constexpr int kTop = 2048, kRows = 8; const int64_t n_keys = 4096;
     const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
     std::mt19937 rng(1201); std::normal_distribution<float> nd(0.f, 1.f);
@@ -619,6 +625,7 @@ void test_attend_stress(cudaStream_t st) {
     void* scr = zeros<uint8_t>(attn_scratch_bytes(kRows, 16, kTop, n_keys));
     int32_t *d_all = dev(all_pos), *d_qpos = dev(qpos), *d_sel = dev(sel_h);
     for (KvFmt fmt : {KvFmt::Int8, KvFmt::Fp8}) {
+        if (flash_fp8 && fmt == KvFmt::Int8) continue;
         SdsaCache c{}; c.fmt = fmt; c.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
         kv_store(dk, dv, kSdsaHeadDim, d_all, (int) n_keys, c, st);
         const auto hkv = host(c.kv, (size_t) n_keys * kv_row_bytes(fmt)); const size_t rb = kv_row_bytes(fmt);
@@ -676,8 +683,11 @@ void test_attend_stress(cudaStream_t st) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    const bool flash_fp8 = argc == 2 && std::strcmp(argv[1], "--flash-fp8") == 0;
+    if (flash_fp8) std::puts("Flash SDSA: FP8 KV, BF16 control, INT8 KV excluded");
     bool do_bench = false, topk_only = false, wide_only = false, bench_rows = false, panels_only = false, panels_bench = false;
     for (int i = 1; i < argc; ++i) {
+        if (!flash_fp8 && std::strcmp(argv[i], "--flash-fp8") == 0) return 2;  // no partial suites
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
         if (std::strcmp(argv[i], "--bench-rows") == 0) bench_rows = true;
         if (std::strcmp(argv[i], "--topk") == 0) topk_only = true;
@@ -685,7 +695,8 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--panels") == 0) panels_only = true;
         if (std::strcmp(argv[i], "--panels-bench") == 0) panels_bench = true;
     }
-    cudaStream_t st = nullptr; ck(cudaStreamCreate(&st), "cudaStreamCreate");
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreate(&st), "cudaStreamCreate");
     if (bench_rows) bench_rows_tc(st);
     else if (panels_only) { test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); bench_idx_panels(st); }
     else if (panels_bench) bench_idx_panels(st);
@@ -694,11 +705,13 @@ int main(int argc, char** argv) {
         test_idx_selection(st, do_bench);
         if (do_bench) bench_idx_topk_depth(st);
     } else {
-        test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
+        test_idx_scores_parity(st, 4); test_idx_scores_parity(st, 8);
+        test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
         test_idx_panels_parity(st); test_idx_panel_select(st, do_bench);
         test_idx_selection(st, do_bench);
-        test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
-        test_attend_tiny_weights(st);
+        test_attend_and_q8_parity(st, 16, flash_fp8); test_attend_and_q8_parity(st, 32, flash_fp8);
+        test_attend_h8_parity(st, flash_fp8); test_attend_stress(st, flash_fp8);
+        test_attend_tiny_weights(st, flash_fp8);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");

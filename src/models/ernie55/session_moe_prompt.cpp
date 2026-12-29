@@ -1,5 +1,6 @@
 // src/models/ernie55/session_moe_prompt.cpp - ERNIE-5.5-Flash session: the prompt MoE chunk loop.
 #include "models/ernie55/session_internal.hpp"
+#include "basalt/platform/cpu.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -536,6 +537,7 @@ bool ErnieSession::moe_prompt(int l, int moe_l, int T, const float* x_lat, const
                 n_prompt_cpu_ += (int64_t) cpu.jobs.size();
                 n_prompt_cpu_rows_ += (int64_t) cpu.pair.size();
                 cpu.th = std::thread([this, tier, moe_l, &cpu, L] {
+                    (void) basalt::platform::pin_current_thread_to_helper_cpus();
                     const kernels::cpu::NativeFmt& f = tier->fmt(moe_l);
                     for (size_t i = 0; i < cpu.act_tok.size(); ++i)
                         kernels::cpu::native_quant_act(f, cpu_x_ + (size_t) cpu.act_tok[i] * L,

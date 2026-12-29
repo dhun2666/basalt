@@ -171,23 +171,48 @@ ExpertPool::ExpertPool(int n_workers, int low_workers, PoolAffinity affinity)
     // On hybrid CPUs, `--pool-affinity p-cores` restricts every worker's processor mask to the performance cores so
     // the OS scheduler cannot migrate workers onto E-cores mid-layer.  `auto` and `all` stay unpinned (zero
     // default-path change), and non-hybrid multi-L3 hosts keep their L3-group placement below.
-    bool placed = topo_.is_hybrid && affinity == PoolAffinity::PCores;
-    for (int i = 0; i < n_; ++i) {
-        threads_.emplace_back([this, i] { worker(i); });
-        if (placed && !topo_.worker_cores.empty() &&
-            !basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], topo_.worker_cores)) {
-            placed = false;
-            basalt::log::warn("basalt", "expert pool: this OS places no worker within a core set, running on every core");
+    std::vector<int> pin_targets = topo_.worker_cores;
+    if (!topo_.is_hybrid && !topo_.worker_cores.empty() && n_ > (int) topo_.worker_cores.size() &&
+        n_ <= 2 * (int) topo_.worker_cores.size()) {
+        for (int pc : topo_.worker_cores) {
+            char spath[96];
+            std::snprintf(spath, sizeof spath, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", pc);
+            if (std::FILE* sf = std::fopen(spath, "r")) {
+                int a = -1, b = -1;
+                char sep = 0;
+                if (std::fscanf(sf, "%d%c%d", &a, &sep, &b) == 3 && sep == ',') {
+                    const int sib = (a == pc) ? b : a;
+                    if (sib >= 0 && sib != topo_.host_core) pin_targets.push_back(sib);
+                }
+                std::fclose(sf);
+            }
         }
     }
-    if (!topo_.is_hybrid && n_ > 1) {
+    const bool pin_1to1 = !topo_.is_hybrid && !pin_targets.empty() && n_ <= (int) pin_targets.size();
+    const bool hybrid_pcores = topo_.is_hybrid && affinity == PoolAffinity::PCores && !topo_.worker_cores.empty();
+    worker_pin_.assign((size_t) n_, {});
+    if (pin_1to1) {
+        for (int i = 0; i < n_; ++i) worker_pin_[(size_t) i] = {pin_targets[(size_t) i]};
+    } else if (hybrid_pcores) {
+        for (int i = 0; i < n_; ++i) worker_pin_[(size_t) i] = topo_.worker_cores;
+    } else if (!topo_.is_hybrid && n_ > 1) {
         std::vector<int> allowed = topo_.worker_cores;
         if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
         const int hcpu = basalt::platform::current_cpu();
         const auto plan = plan_l3_smt_worker_groups(n_, low_workers, hcpu >= 0 ? hcpu : topo_.host_core,
                                                     basalt::platform::cpu_l3_groups(/*respect_affinity=*/true), allowed);
-        for (size_t i = 0; i < plan.size() && i < threads_.size(); ++i)
-            (void) basalt::platform::pin_thread_to_cpus(threads_[i], plan[i]);
+        for (size_t i = 0; i < plan.size() && i < (size_t) n_; ++i) worker_pin_[i] = plan[i];
+    }
+    for (int i = 0; i < n_; ++i) {
+        threads_.emplace_back([this, i] {
+            if (!worker_pin_[(size_t) i].empty())
+                (void) basalt::platform::pin_current_thread_to_cpus(worker_pin_[(size_t) i]);
+            worker(i);
+        });
+    }
+    if (pin_1to1) {
+        basalt::log::info("basalt", "expert pool: pinned %d workers 1:1 to logical CPUs (%d..%d, host core %d + sibling isolated)",
+                          n_, pin_targets.front(), pin_targets[(size_t) (n_ - 1)], topo_.host_core);
     }
     if (low_workers >= 1 && low_workers < n_) {
         tune_low_ = low_workers;

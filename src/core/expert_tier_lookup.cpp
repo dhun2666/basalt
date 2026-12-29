@@ -311,10 +311,10 @@ bool ExpertTier::retain_staged(int layer, int e, const uint8_t* staged, const st
 }
 
 int ExpertTier::home_card(int layer, int e) const {
-    if (peers_.empty()) return -1;
+    if (peers_.empty() || layer < 0 || layer >= (int) layer_card_.size()) return -1;
     if (!split_.on()) {
         const int c = layer_card_[(size_t) layer];
-        return peers_[(size_t) c]->has(layer, e) ? c : -1;
+        return c >= 0 && peers_[(size_t) c]->has(layer, e) ? c : -1;
     }
     for (size_t c = 0; c < peers_.size(); ++c)
         if (peers_[c]->has(layer, e)) return (int) c;
