@@ -702,7 +702,8 @@ int main(int argc, char** argv) {
     if (bench_ar) bench_d3(s0), bench_router_latent(s0);
     test_stream_bf16();
     test_router_bf16();
-    const Draft draft = make_draft();
+    std::vector<Draft> drafts;   // every width mx_screen_top1_partial dispatches on
+    for (const int width : {2048, 3072, 4096, 5632}) drafts.push_back(make_draft(width));
     std::vector<bk::TpLink> links;
     if (p2p) links.push_back(bk::TpLink::P2P);
     else std::printf("SKIP the P2P link: no P2P between the cards\n");
@@ -720,7 +721,7 @@ int main(int argc, char** argv) {
             test_ar_step_chain(rk, soak, "");
             test_ar_step_recovery(rk);
             test_ar_step_failed_wait(rk);
-            test_draft_screen(rk, draft);
+            for (const Draft& draft : drafts) test_draft_screen(rk, draft);
             if (bench_ar) bench_ar_wire(rk);
         }
         {

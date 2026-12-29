@@ -237,11 +237,13 @@ void mx_screen_top1_partial(const void* screen, const void* head_mxfp8, const vo
     if (map) {
         if (n_in == 2048) MX_PART(2048, true);
         else if (n_in == 3072) MX_PART(3072, true);
-        else MX_PART(4096, true);
+        else if (n_in == 4096) MX_PART(4096, true);
+        else MX_PART(5632, true);
     } else {
         if (n_in == 2048) MX_PART(2048, false);
         else if (n_in == 3072) MX_PART(3072, false);
-        else MX_PART(4096, false);
+        else if (n_in == 4096) MX_PART(4096, false);
+        else MX_PART(5632, false);
     }
 #undef MX_PART
     check("mx_screen_top1_partial");
