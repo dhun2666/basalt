@@ -18,15 +18,9 @@ but has not run on a GPU.
 ### Benchmarks
 
 **Model used:** Mistral's official
-[NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) weights
-(revision `5941d16`), converted with this repo's `tools/convert` into a 227.6 GiB pack. No fine-tuning or weight
-editing was applied. What the conversion does to the precision:
-
-- **MoE experts** (206.4 GiB): **not requantized.** Mistral's released MXFP4 values are repacked bit for bit.
-- **Dense projections and the output head**, which Mistral ships in BF16 (about 27 GiB): **rounded once to MXFP8**
-  (13.8 GiB in the pack).
-- **All other tensors** (token embedding, routers, latent projections, vision tower, norms and the like): kept in BF16
-  or F32.
+[Mistral 5 Flash weights](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview), just converted to Basalt
+format (227.6 GiB). The experts keep Mistral's own MXFP4 values bit for bit (not requantized); the conversion stores the
+BF16 dense layers as MXFP8.
 
 Measured on 2026-12-29 on the hardware above (both GPUs at a 500 W power limit, PCIe x8 per card, driver 620.73.04),
 with 4 slots, FP8 K/V and `spec` 4, compiled for Zen 5 (what `HOST_MARCH=znver5`
