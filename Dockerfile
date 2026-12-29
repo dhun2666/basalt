@@ -38,6 +38,8 @@ FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 # Models built into the image (cmake -DBASALT_MODELS): "all" skips deprecated models; a semicolon list of
 # architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
 ARG BASALT_MODELS=mistral5
+# Host CPU tuning (-march), e.g. znver5; empty builds for any supported x86-64 CPU
+ARG HOST_MARCH=
 ARG GIT_COMMIT=unknown
 ARG GIT_SHORT=unknown
 ARG GIT_TREE=unknown
@@ -55,7 +57,7 @@ COPY . /opt/basalt/
 # COPY preserves checkout modes. Keep the shipped sources readable by the runtime user even with umask 077.
 # The web-only docs are removed after the build, which stamps a checkout with missing tracked files as modified.
 RUN chmod -R a+rX,go-w serve tools data docs pyproject.toml uv.lock LICENSE THIRD_PARTY_LICENSES \
-    && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 -DBASALT_MODELS="${BASALT_MODELS}" \
+    && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 -DBASALT_MODELS="${BASALT_MODELS}" -DBASALT_HOST_MARCH="${HOST_MARCH}" \
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
        cmake --build build -j"$(nproc)" \
     && rm -rf docs/img docs/community docs/assets
@@ -68,7 +70,7 @@ ARG GIT_COMMIT=unknown
 ARG GIT_SHORT=unknown
 ARG GIT_TREE=unknown
 
-LABEL org.opencontainers.image.title="basalt-x870e mistral5-only" \
+LABEL org.opencontainers.image.title="basalt-mistral5-flash" \
       org.opencontainers.image.revision="${GIT_COMMIT}" \
       basalt.git.commit="${GIT_COMMIT}" \
       basalt.git.short="${GIT_SHORT}" \

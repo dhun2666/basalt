@@ -1,3 +1,67 @@
+> **This is a fork of [Basalt](https://github.com/jesdga95/basalt) that adds Mistral 5 Flash (422B).** It is not
+> affiliated with or supported by the Basalt maintainers, who are
+> [not adding new models for now](https://github.com/jesdga95/basalt/issues/3204).
+> Everything after the next section is upstream's README.
+
+## Mistral 5 Flash in this fork
+
+**What it adds** to upstream `566b9dbb6`: the
+[Mistral 5 Flash Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) model and its
+conversion, two-GPU peer and tensor modes, and a few engine changes (idle chats move to RAM before long reads, io_uring
+reads, CPU pinning, shared base packs).
+
+**Tested on** two RTX PRO 6000 Blackwell 96 GB cards in peer mode, a Ryzen 7 9800X3D with 245 GB of RAM, Linux, built
+with `HOST_MARCH=znver5`, with 4 slots, a 1M context, FP8 K/V and `spec` 4. Other hardware, a single GPU, tensor mode,
+Windows and the other models are untested in this fork. The default portable build compiles and passes the CPU tests
+but has not run on a GPU.
+
+### Build
+
+```sh
+git clone https://github.com/dhun2666/basalt
+cd basalt
+docker build -t basalt-mistral5-flash .                             # any supported x86-64 CPU
+docker build --build-arg HOST_MARCH=znver5 -t basalt-mistral5-flash .  # tuned for Zen 5
+```
+
+The image holds the `mistral5` architecture only; `--build-arg BASALT_MODELS=all` builds every model (untested here).
+
+### Model
+
+Convert Mistral's release yourself, as described in [docs/models/mistral5.md](docs/models/mistral5.md#pack). The pack is
+about 228 GiB with vision. The weights have their own license (Mistral 5 Ecosystem Open-Weight License), not this
+repository's MIT license.
+
+### Run
+
+Save this as `appdata/basalt/basalt_config.json`, with the pack in `models/`:
+
+```json
+{
+  "version": 2,
+  "models": [{ "model": "/models/Mistral-5-Flash-422B-MXFP4.basalt", "alias": "Mistral-5-Flash-422B",
+               "gpu": "0,1", "gpu-mode": "peer", "kv": "fp8", "spec": 4, "max-context": 1048576,
+               "max-running": 4, "vision": "dynamic" }],
+  "server": { "port": 8080 }
+}
+```
+
+```sh
+docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all \
+  --ipc=host --ulimit memlock=-1 --security-opt seccomp=unconfined \
+  -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models:ro" \
+  -p 127.0.0.1:8080:8080 basalt-mistral5-flash
+```
+
+UID 1000 must be able to write `appdata/basalt` and read the pack.
+
+### Credits
+
+Basalt is by Jesús Gulfo and contributors (MIT). Flash support builds on the work of
+[operantboog](https://github.com/jesdga95/basalt/pull/4278) and 7catdev (two-GPU tensor mode and sparse kernels).
+
+---
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4.1-flash**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
